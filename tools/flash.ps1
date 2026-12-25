@@ -12,17 +12,17 @@ $ErrorActionPreference = "Stop"
 Set-Location (Split-Path $PSScriptRoot -Parent)
 . "$env:USERPROFILE\export-esp.ps1"
 
-$elf = "D:\qpb\xtensa-esp32s3-espidf\release\qmxpan"
+$elf = "C:\qpb-se\xtensa-esp32s3-espidf\release\qmxpan"
 if (-not $DerlemeYok) {
     cargo build --release
     if ($LASTEXITCODE -ne 0) { throw "Derleme başarısız" }
 }
-$boot = Get-ChildItem "D:\qpb\xtensa-esp32s3-espidf\release\build" -Recurse -Filter bootloader.bin |
+$boot = Get-ChildItem "C:\qpb-se\xtensa-esp32s3-espidf\release\build" -Recurse -Filter bootloader.bin |
     Sort-Object LastWriteTime -Descending | Select-Object -First 1
 if (-not $boot) { throw "Derlenmiş bootloader.bin bulunamadı" }
 Write-Host "Önyükleyici: $($boot.FullName)"
 
-espflash flash --port $Port --chip esp32s3 --flash-size 16mb `
+espflash flash --port $Port --baud 921600 --chip esp32s3 --flash-size 16mb `
     --bootloader $boot.FullName `
     --partition-table partitions.csv `
     --erase-parts otadata `

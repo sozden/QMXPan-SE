@@ -1,9 +1,9 @@
 ﻿# Kartı RESETLEMEDEN seri kaydı dosyaya yazar (DTR/RTS kapalı).
-# Kullanım: tools\serlog.ps1 -Port COM23 -Seconds 120 -Out D:\QMXPan\ser.log
+# Kullanım: tools\serlog.ps1 -Port COM23 -Seconds 120 -Out D:\QMXPan-SE\ser.log
 param(
     [string]$Port = "COM23",
     [int]$Seconds = 120,
-    [string]$Out = "D:\QMXPan\ser.log"
+    [string]$Out = "D:\QMXPan-SE\ser.log"
 )
 $sp = New-Object System.IO.Ports.SerialPort $Port, 115200, None, 8, One
 $sp.DtrEnable = $false

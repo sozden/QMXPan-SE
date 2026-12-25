@@ -3,7 +3,7 @@ CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
 CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
 CONFIG_PARTITION_TABLE_CUSTOM=y
 # CMake projesi derleme klasöründe çalıştığı için mutlak yol gerekiyor
-CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="D:/QMXPan/partitions.csv"
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="D:/QMXPan-SE/partitions.csv"
 
 # OTA: yeni yazılım ilk açılışta kendini "sağlam" işaretlemezse (ör. çökerse)
 # önyükleyici bir önceki sürüme döner. USB yüklemede tools\flash.ps1 kullan
@@ -27,11 +27,22 @@ CONFIG_SPIRAM_XIP_FROM_PSRAM=y
 # RGB ekran için önerilen önbellek ayarları
 CONFIG_ESP32S3_DATA_CACHE_64KB=y
 CONFIG_ESP32S3_DATA_CACHE_LINE_64B=y
-CONFIG_LCD_RGB_ISR_IRAM_SAFE=y
+# IRAM_SAFE kapalı: flash eşlenirken (OTA) önbellek kısa süre kapanıyor; IRAM'deki
+# ekran kesmesi o anda PSRAM'deki görüntüyü okuyup kartı çökertiyordu (EFOS'ta
+# görüldü). Kapalıyken kesme bekletilir, ekran en çok bir kare kayar.
+CONFIG_LCD_RGB_ISR_IRAM_SAFE=n
 CONFIG_LCD_RGB_RESTART_IN_VSYNC=y
 
 # USB host: QMX'in birleşik (ses + 2 seri port) tanımlayıcısı 256 bayttan büyük
 CONFIG_USB_HOST_CONTROL_TRANSFER_MAX_SIZE=2048
+# QMX bir USB hub üzerinden de bağlanabilsin (yoksa hub, QMX sanılıp bekleniyordu)
+CONFIG_USB_HOST_HUBS_SUPPORTED=y
+CONFIG_USB_HOST_HUB_MULTI_LEVEL=y
+# I/Q paketleri 3'erli değil 8'erli istenir. 3'te kuyruk yalnız ~6 ms'ydi: ekran
+# çizimi ve WiFi çekirdek 0'ı meşgul edince örneklerin dörtte biri kayboluyordu
+CONFIG_UAC_NUM_PACKETS_PER_URB=8
+# WiFi ve ağ tamponları önce PSRAM'den: iç RAM'de ~7 KB kalınca bağlantı aksıyordu
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
 
 # İşlemci
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
@@ -46,6 +57,8 @@ CONFIG_PTHREAD_TASK_STACK_SIZE_DEFAULT=8192
 # HTTPS (güneş verisi): TLS tamponları PSRAM'de, tam kök sertifika paketi
 CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
 CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_FULL=y
+# Donanım AES iç RAM'de DMA tamponu ister; iç RAM azalınca HTTPS kopuyor
+CONFIG_MBEDTLS_HARDWARE_AES=n
 
 # Ağ görevlerinin (solar, dx) yığınları PSRAM'de olabilsin; iç RAM I/Q'ya kalsın
 CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY=y

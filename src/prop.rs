@@ -7,8 +7,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::fonts::{F_B12, F_B14, F_B16, F_B30, F_R11};
-use crate::gfx::{blend, rgb, rrect, text, text_c, text_r, th};
+use crate::gfx::{self, blend, dot, dot_c, dot_r, fill, head, mix, outline, rgb, th, tint};
 use crate::lcd::{Framebuffer, W};
 use crate::meters::{draw_tabs, Tab};
 use crate::solar::{self, Solar};
@@ -17,14 +16,15 @@ const LAND: &[u8] = include_bytes!("../assets/land_520x260.bin");
 const MW: i32 = 520;
 const MH: i32 = 260;
 const MX: i32 = 8;
-const MY: i32 = 38;
+const MY: i32 = 36;
 
 /// Sağdaki kartlar
 const CX: i32 = 538;
 const CW: i32 = 124;
 const CH: i32 = 61;
 /// Alttaki band tablosu
-const TY: i32 = 308;
+const TY: i32 = 304;
+const TH: i32 = 116;
 
 fn is_land(x: i32, y: i32) -> bool {
     let i = (y * 65 + x / 8) as usize;
@@ -45,6 +45,7 @@ pub struct Prop {
     map_qth: String,
     gen: u32,
     state: String,
+    skin: u8,
 }
 
 impl Prop {
@@ -55,16 +56,19 @@ impl Prop {
             map_qth: String::new(),
             gen: u32::MAX,
             state: String::new(),
+            skin: 0,
         }
     }
 
     pub fn enter(&mut self, fb: &mut Framebuffer) {
-        fb.buf.fill(th::BG);
-        crate::gfx::fill(fb, 0, 0, W as i32, 30, th::PN);
-        let x = text(fb, &F_B16, 12, 21, "QMXPan", th::CY);
-        text(fb, &F_B14, x + 12, 20, "PROPAGATION", th::TX);
-        rrect(fb, MX - 2, MY - 2, MW + 4, MH + 4, 6, th::LN);
+        fb.buf.fill(th().bg);
+        // Başlık: ince bir LCD şeridi
+        fill(fb, 0, 0, W as i32, 30, head().bg);
+        dot(fb, 12, 5, "PROPAGATION", 3, tint(head().ink, |a| a.mode));
+        dot_r(fb, W as i32 - 12, 9, "QMXPan", 2, head().mu);
+        outline(fb, MX - 1, MY - 1, MW + 2, MH + 2, 1, th().ln);
         draw_tabs(fb, Tab::Prop);
+        self.skin = gfx::skin();
         self.map_min = u64::MAX;
         self.gen = u32::MAX;
     }
@@ -101,10 +105,15 @@ impl Prop {
                 ((lon - slon) * rad).cos()
             })
             .collect();
-        let (oc_d, ld_d) = (0x1b3a5e, 0x3d6b4c);
-        let (oc_n, ld_n) = (0x0a1428, 0x172a22);
-        let grey = rgb(0xffb347);
-        let grid = rgb(0x8494b2);
+        // Tek renkli LCD: deniz ile karayı ve geceyle gündüzü parlaklık ayırır
+        let ((oc_d, ld_d), (oc_n, ld_n)) = if gfx::colorful() {
+            ((0x1c4f88, 0x5fa04e), (0x091630, 0x1c3a2a))
+        } else if self.skin == 1 {
+            ((0xb4d81c, 0x5c7410), (0x7f9a14, 0x26340a))
+        } else {
+            ((0x2c3b10, 0x9cbc1c), (0x0b1004, 0x34460c))
+        };
+        let (grey, grid) = (tint(th().sel, |a| a.warn), th().mu);
         for y in 0..MH {
             let lat = 90.0 - (y as f32 + 0.5) / MH as f32 * 180.0;
             let (sl, cl) = ((lat * rad).sin(), (lat * rad).cos());
@@ -150,16 +159,15 @@ impl Prop {
         // Güneşin tepe noktası
         if ok {
             let (sx, sy) = to_px(dec, slon);
-            self.dot(sx, sy, 9.0, rgb(0xffd23f), 50);
-            self.dot(sx, sy, 5.0, rgb(0xffd23f), 255);
-            self.dot(sx, sy, 2.5, rgb(0xfff4c0), 255);
+            self.dot(sx, sy, 10.0, th().bg, 255);
+            self.dot(sx, sy, 7.5, tint(th().sel, |a| a.freq), 255);
         }
         // Kendi konumumuz
         if let Some((lat, lon)) = solar::locator(qth) {
             let (qx, qy) = to_px(lat, lon);
-            self.dot(qx, qy, 6.0, th::CY, 90);
-            self.dot(qx, qy, 3.5, th::CY, 255);
-            self.dot(qx, qy, 1.5, th::ON_CY, 255);
+            self.dot(qx, qy, 7.0, th().bg, 255);
+            self.dot(qx, qy, 5.0, th().dial, 255);
+            self.dot(qx, qy, 2.2, th().bg, 255);
         }
         for y in 0..MH {
             let o = (MY + y) as usize * W + MX as usize;
@@ -186,137 +194,149 @@ impl Prop {
     }
 }
 
-fn mix(a: u32, b: u32, t: f32) -> u32 {
-    let ch = |s: u32| {
-        let x = ((a >> s) & 0xFF) as f32;
-        let y = ((b >> s) & 0xFF) as f32;
-        ((x + (y - x) * t + 0.5) as u32).min(255) << s
-    };
-    ch(16) | ch(8) | ch(0)
-}
-
 fn num(s: &str) -> Option<f32> {
     s.trim().parse::<f32>().ok()
 }
 
-/// Değere göre renk: iyi yeşil, orta kehribar, kötü kırmızı
-fn grade(good: bool, fair: bool) -> u16 {
-    if good {
-        th::GR
-    } else if fair {
-        th::AM
-    } else {
-        th::RD
+/// Değerin durumu: kutunun altındaki üç bölmeli çubukta gösterilir
+#[derive(Clone, Copy, PartialEq)]
+enum Grade {
+    None,
+    Poor,
+    Fair,
+    Good,
+}
+
+impl Grade {
+    /// Renkli ekranda yeşil / kehribar / kırmızı
+    fn color(self, mono: u16) -> u16 {
+        match self {
+            Grade::Good => tint(mono, |a| a.ok),
+            Grade::Fair => tint(mono, |a| a.warn),
+            Grade::Poor => tint(mono, |a| a.bad),
+            Grade::None => mono,
+        }
     }
 }
 
-fn card(fb: &mut Framebuffer, i: i32, label: &str, val: &str, unit: &str, c: u16) {
+fn grade(good: bool, fair: bool) -> Grade {
+    if good {
+        Grade::Good
+    } else if fair {
+        Grade::Fair
+    } else {
+        Grade::Poor
+    }
+}
+
+fn card(fb: &mut Framebuffer, i: i32, label: &str, val: &str, unit: &str, g: Grade) {
+    let t = th();
     let x = CX + (i % 2) * (CW + 6);
-    let y = MY - 2 + (i / 2) * (CH + 5);
-    rrect(fb, x, y, CW, CH, 8, th::PN);
-    text(fb, &F_B12, x + 10, y + 17, label, th::MU);
-    let e = text(fb, &F_B30, x + 10, y + 50, val, c);
-    if !unit.is_empty() {
-        text(fb, &F_B12, e + 4, y + 50, unit, th::MU);
+    let y = MY - 1 + (i / 2) * (CH + 6);
+    fill(fb, x, y, CW, CH, t.key);
+    dot(fb, x + 4, y + 5, label, 2, t.mu);
+    let e = dot(fb, x + 4, y + 23, val, 4, t.ink);
+    dot(fb, e - 1, y + 37, unit, 2, t.mu);
+    if g != Grade::None {
+        let n = [Grade::Poor, Grade::Fair, Grade::Good].iter().position(|&k| k == g).unwrap_or(0) as i32;
+        for k in 0..3 {
+            fill(fb, x + 4 + k * 40, y + CH - 6, 36, 3, if k <= n { g.color(t.ink) } else { t.ln });
+        }
     }
 }
 
 fn draw_cards(fb: &mut Framebuffer, s: Option<&Solar>) {
     let Some(s) = s else {
         for (i, l) in ["SOLAR FLUX", "SUNSPOTS", "A INDEX", "K INDEX", "X-RAY", "SOLAR WIND", "BZ", "NOISE"].iter().enumerate() {
-            card(fb, i as i32, l, "—", "", th::MU);
+            card(fb, i as i32, l, "-", "", Grade::None);
         }
         return;
     };
-    let dash = |v: &str| if v.is_empty() { "—".to_string() } else { v.to_string() };
+    let dash = |v: &str| if v.is_empty() { "-".to_string() } else { v.to_string() };
     let sfi = num(&s.sfi);
-    card(fb, 0, "SOLAR FLUX", &dash(&s.sfi), "", sfi.map_or(th::MU, |v| grade(v >= 120.0, v >= 90.0)));
-    card(fb, 1, "SUNSPOTS", &dash(&s.ssn), "", th::TX);
+    card(fb, 0, "SOLAR FLUX", &dash(&s.sfi), "", sfi.map_or(Grade::None, |v| grade(v >= 120.0, v >= 90.0)));
+    card(fb, 1, "SUNSPOTS", &dash(&s.ssn), "", Grade::None);
     let a = num(&s.a);
-    card(fb, 2, "A INDEX", &dash(&s.a), "", a.map_or(th::MU, |v| grade(v < 8.0, v < 20.0)));
+    card(fb, 2, "A INDEX", &dash(&s.a), "", a.map_or(Grade::None, |v| grade(v < 8.0, v < 20.0)));
     let k = num(&s.k);
-    card(fb, 3, "K INDEX", &dash(&s.k), "", k.map_or(th::MU, |v| grade(v <= 2.0, v <= 4.0)));
+    card(fb, 3, "K INDEX", &dash(&s.k), "", k.map_or(Grade::None, |v| grade(v <= 2.0, v <= 4.0)));
     let xc = s.xray.chars().next().unwrap_or(' ');
     card(fb, 4, "X-RAY", &dash(&s.xray), "", grade(matches!(xc, 'A' | 'B'), xc == 'C'));
     let w = num(&s.wind);
-    card(
-        fb,
-        5,
-        "SOLAR WIND",
-        &w.map_or("—".into(), |v| format!("{v:.0}")),
-        "km/s",
-        w.map_or(th::MU, |v| grade(v < 450.0, v < 600.0)),
-    );
+    let val = w.map_or("-".into(), |v| format!("{v:.0}"));
+    card(fb, 5, "SOLAR WIND", &val, "km/s", w.map_or(Grade::None, |v| grade(v < 450.0, v < 600.0)));
     let bz = num(&s.bz);
-    card(
-        fb,
-        6,
-        "BZ",
-        &bz.map_or("—".into(), |v| format!("{v:.1}")),
-        "nT",
-        bz.map_or(th::MU, |v| grade(v > -5.0, v > -10.0)),
-    );
-    card(fb, 7, "NOISE", &dash(&s.noise), "", th::TX);
+    let val = bz.map_or("-".into(), |v| format!("{v:.1}"));
+    // "-10.5 nT" sığmaz; birim ancak kısa değerde yazılır
+    let unit = if val.len() <= 4 { "nT" } else { "" };
+    card(fb, 6, "BZ", &val, unit, bz.map_or(Grade::None, |v| grade(v > -5.0, v > -10.0)));
+    card(fb, 7, "NOISE", &dash(&s.noise), "", Grade::None);
 }
 
+/// Yayılım tahmini: Good dolu, Fair ışıklı zemin, Poor çerçeve
 fn pill(fb: &mut Framebuffer, x: i32, y: i32, w: i32, cond: &str) {
-    let (bg, fg) = match cond {
-        "Good" => (th::GR, th::ON_CY),
-        "Fair" => (th::AM, th::ON_AM),
-        "Poor" => (th::RD, rgb(0x2a0808)),
-        _ => (th::PN2, th::MU),
+    let t = th();
+    let c = match cond {
+        "Good" => {
+            fill(fb, x, y, w, 34, Grade::Good.color(t.sel));
+            t.on_sel
+        }
+        "Fair" => {
+            fill(fb, x, y, w, 34, t.key2);
+            Grade::Fair.color(t.ink)
+        }
+        _ => {
+            outline(fb, x, y, w, 34, 1, t.ln);
+            if cond.is_empty() { t.mu } else { Grade::Poor.color(t.mu) }
+        }
     };
-    rrect(fb, x, y, w, 30, 15, bg);
-    let l = if cond.is_empty() { "—" } else { cond };
-    text_c(fb, &F_B14, x + w / 2, y + 20, l, fg);
+    dot_c(fb, x + w / 2, y + 7, if cond.is_empty() { "-" } else { cond }, 3, c);
 }
 
 fn draw_table(fb: &mut Framebuffer, s: Option<&Solar>) {
-    crate::gfx::fill(fb, 0, TY, W as i32, 440 - TY - 2, th::BG);
-    rrect(fb, 8, TY, 560, 118, 10, th::PN);
-    // Başlıklar
-    let col = |i: i32| 100 + i * 116;
-    text(fb, &F_B12, 22, TY + 22, "BANDS", th::MU);
+    let t = th();
+    fill(fb, 0, TY, W as i32, TH, t.bg);
+    fill(fb, MX - 1, TY, 522, TH, t.key);
+    let col = |i: i32| 88 + i * 109;
+    dot(fb, 16, TY + 8, "BANDS", 2, t.mu);
     for (i, g) in solar::GROUPS.iter().enumerate() {
-        text_c(fb, &F_B14, col(i as i32) + 52, TY + 22, g, th::TX);
+        dot_c(fb, col(i as i32) + 52, TY + 8, g, 2, t.ink);
     }
-    text(fb, &F_B14, 22, TY + 56, "DAY", th::AM);
-    text(fb, &F_B14, 22, TY + 96, "NIGHT", th::VI);
+    dot(fb, 16, TY + 40, "DAY", 2, t.ink);
+    dot(fb, 16, TY + 82, "NIGHT", 2, t.ink);
     for i in 0..4 {
         let (d, n) = s.map(|s| (s.bands[i].0.as_str(), s.bands[i].1.as_str())).unwrap_or(("", ""));
-        pill(fb, col(i as i32), TY + 36, 104, d);
-        pill(fb, col(i as i32), TY + 76, 104, n);
+        pill(fb, col(i as i32), TY + 30, 104, d);
+        pill(fb, col(i as i32), TY + 72, 104, n);
     }
     // Sağda: jeomanyetik alan, aurora, MUF ve kaynak
-    let x = 578;
-    rrect(fb, x, TY, 214, 118, 10, th::PN);
-    let row = |fb: &mut Framebuffer, y: i32, l: &str, v: &str, c: u16| {
-        text(fb, &F_B12, x + 12, y, l, th::MU);
-        text_r(fb, &F_B14, x + 202, y, v, c);
+    let x = CX;
+    fill(fb, x, TY, 254, TH, t.key);
+    let row = |fb: &mut Framebuffer, y: i32, l: &str, v: &str| {
+        dot(fb, x + 8, y, l, 2, t.mu);
+        dot_r(fb, x + 246, y, v, 2, t.ink);
     };
     match s {
         Some(s) => {
-            let gm = s.geomag.as_str();
-            let gc = match gm {
-                "VR QUIET" | "QUIET" | "INACTIVE" => th::GR,
-                "UNSETTLD" | "ACTIVE" => th::AM,
-                _ => th::RD,
-            };
-            row(fb, TY + 24, "GEOMAG FIELD", gm, gc);
-            row(fb, TY + 48, "AURORA", &s.aurora, th::TX);
+            row(fb, TY + 12, "GEOMAG.", &s.geomag);
+            row(fb, TY + 38, "AURORA", &s.aurora);
             let muf = match s.muf.as_str() {
                 "" | "NoRpt" => "no report".to_string(),
                 m => format!("{m} MHz"),
             };
-            row(fb, TY + 72, "MUF", &muf, th::TX);
-            let upd = s.updated.split_whitespace().rev().nth(1).unwrap_or("").to_string();
-            text(fb, &F_R11, x + 12, TY + 104, &format!("N0NBH · {upd} UTC"), th::MU);
+            row(fb, TY + 64, "MUF", &muf);
+            let upd = s.updated.split_whitespace().rev().nth(1).unwrap_or("");
+            row(fb, TY + 92, "N0NBH", &format!("{upd} UTC"));
         }
         None => {
             let st = solar::STATE.lock().unwrap().clone();
-            text(fb, &F_B14, x + 12, TY + 30, "No data yet", th::AM);
-            text(fb, &F_R11, x + 12, TY + 52, &st, th::MU);
-            text(fb, &F_R11, x + 12, TY + 104, "Source: N0NBH (hamqsl.com)", th::MU);
+            dot(fb, x + 8, TY + 12, "No data yet", 2, t.ink);
+            // Uzun durum yazısı iki satıra bölünür
+            let c: Vec<char> = st.chars().collect();
+            for (i, l) in c.chunks(20).take(2).enumerate() {
+                dot(fb, x + 8, TY + 38 + i as i32 * 20, &l.iter().collect::<String>(), 2, t.mu);
+            }
+            dot(fb, x + 8, TY + 92, "from hamqsl.com", 2, t.mu);
         }
     }
 }

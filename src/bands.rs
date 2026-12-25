@@ -1,4 +1,5 @@
-//! Amatör HF bandları (QMX+ 160–6 m) ve band başına son frekans hafızası.
+//! Amatör HF bandları (QMX+ 160–6 m), bant planı, band başına son frekans ve
+//! kullanıcının frekans hafızaları.
 
 use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs, NvsDefault};
 use log::warn;
@@ -29,21 +30,93 @@ pub fn band_of(f: u64) -> Option<usize> {
     BANDS.iter().position(|b| f >= b.lo && f <= b.hi)
 }
 
-/// Band kartında gösterilen bölüm adı (IARU R1 bant planına kabaca göre)
-pub fn segment(f: u64) -> &'static str {
-    let Some(i) = band_of(f) else { return "out of band" };
-    let b = &BANDS[i];
-    if f.abs_diff(b.default) <= 3_000 {
-        return "FT8";
+/// Bant planı bölümünün türü
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Seg {
+    Cw,
+    Digi,
+    Beacon,
+    Phone,
+}
+
+/// IARU 1. bölge HF bant planının sadeleştirilmişi: (başlangıç, bitiş kHz, tür)
+pub const PLAN_R1: [(u32, u32, Seg); 37] = [
+    (1_810, 1_838, Seg::Cw),
+    (1_838, 1_843, Seg::Digi),
+    (1_843, 2_000, Seg::Phone),
+    (3_500, 3_570, Seg::Cw),
+    (3_570, 3_600, Seg::Digi),
+    (3_600, 3_800, Seg::Phone),
+    (5_351, 5_354, Seg::Cw),
+    (5_354, 5_367, Seg::Phone),
+    (7_000, 7_040, Seg::Cw),
+    (7_040, 7_060, Seg::Digi),
+    (7_060, 7_200, Seg::Phone),
+    (10_100, 10_130, Seg::Cw),
+    (10_130, 10_150, Seg::Digi),
+    (14_000, 14_070, Seg::Cw),
+    (14_070, 14_099, Seg::Digi),
+    (14_099, 14_101, Seg::Beacon),
+    (14_101, 14_350, Seg::Phone),
+    (18_068, 18_095, Seg::Cw),
+    (18_095, 18_109, Seg::Digi),
+    (18_109, 18_111, Seg::Beacon),
+    (18_111, 18_168, Seg::Phone),
+    (21_000, 21_070, Seg::Cw),
+    (21_070, 21_149, Seg::Digi),
+    (21_149, 21_151, Seg::Beacon),
+    (21_151, 21_450, Seg::Phone),
+    (24_890, 24_915, Seg::Cw),
+    (24_915, 24_929, Seg::Digi),
+    (24_929, 24_931, Seg::Beacon),
+    (24_931, 24_990, Seg::Phone),
+    (28_000, 28_070, Seg::Cw),
+    (28_070, 28_190, Seg::Digi),
+    (28_190, 28_225, Seg::Beacon),
+    (28_225, 29_700, Seg::Phone),
+    (50_000, 50_100, Seg::Cw),
+    (50_100, 50_300, Seg::Phone),
+    (50_300, 50_400, Seg::Digi),
+    (50_400, 52_000, Seg::Phone),
+];
+
+/// Kullanıcının frekans hafızaları (frekans + mod), NVS'de "mem0".."mem11"
+pub const SLOTS: usize = 12;
+
+pub struct Slots {
+    nvs: Option<EspNvs<NvsDefault>>,
+    pub list: [Option<(u64, u8)>; SLOTS],
+}
+
+impl Slots {
+    pub fn new(part: EspDefaultNvsPartition) -> Self {
+        let nvs = EspNvs::new(part, "qmxpan", true)
+            .map_err(|e| warn!("Frekans hafızaları açılamadı: {e}"))
+            .ok();
+        let mut list = [None; SLOTS];
+        if let Some(n) = nvs.as_ref() {
+            for (i, s) in list.iter_mut().enumerate() {
+                // Üst bitler frekans (Hz), alt 8 bit QMX mod kodu
+                *s = n
+                    .get_u64(&format!("mem{i}"))
+                    .ok()
+                    .flatten()
+                    .filter(|&v| v > 0)
+                    .map(|v| (v >> 8, (v & 0xFF) as u8));
+            }
+        }
+        Self { nvs, list }
     }
-    // CW bölümünün üst sınırı (kHz)
-    let cw_top = [1_838, 3_570, 5_354, 7_040, 10_150, 14_070, 18_095, 21_070, 24_915, 28_070, 50_100][i] * 1000;
-    if i == 4 {
-        "CW · DIGI"
-    } else if f < cw_top {
-        "CW"
-    } else {
-        "SSB"
+
+    /// Kaydeder; `None` hafızayı boşaltır
+    pub fn set(&mut self, i: usize, v: Option<(u64, u8)>) {
+        self.list[i] = v;
+        if let Some(n) = self.nvs.as_ref() {
+            let raw = v.map_or(0, |(f, m)| (f << 8) | m as u64);
+            if let Err(e) = n.set_u64(&format!("mem{i}"), raw) {
+                warn!("Hafıza {i} kaydedilemedi: {e}");
+            }
+        }
     }
 }
 

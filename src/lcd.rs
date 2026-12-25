@@ -12,6 +12,12 @@ use esp_idf_svc::sys::{esp, extra as x};
 pub const W: usize = 800;
 pub const H: usize = 480;
 
+/// Ekran görüntüsü isteği. Ana döngü kareyi bitirince ekranı pencere katmanına
+/// kopyalayıp adresini `SNAP`e yazar (768 KB'lik ikinci bir tampona yer yok);
+/// böylece görüntünün üstü bir kareden, altı başka kareden gelmez.
+pub static SNAP_REQ: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub static SNAP: core::sync::atomic::AtomicPtr<u16> = core::sync::atomic::AtomicPtr::new(null_mut());
+
 /// Ekran tamponunun adresi: yalnız ekran görüntüsü almak için okunur
 pub static FB_PTR: core::sync::atomic::AtomicPtr<u16> = core::sync::atomic::AtomicPtr::new(null_mut());
 

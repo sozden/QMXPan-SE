@@ -5,7 +5,7 @@
 
 use core::ffi::c_void;
 use core::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -22,6 +22,27 @@ pub enum Ev {
     UacGone(usize),
     /// CAT portu çıkarıldı (tutamaç)
     CdcGone(usize),
+}
+
+/// QMX ve QMX+ USB kimliği (hub'daki başka aygıtlardan ayırmak için)
+const VID: u16 = 0x0483;
+const PID: u16 = 0xA34C;
+
+/// Porta bir USB hub takılı (QMX onun arkasında aranıyor)
+pub static HUB: AtomicBool = AtomicBool::new(false);
+
+/// QMX'in USB adresi (0 = görülmedi)
+static QMX_ADDR: AtomicU8 = AtomicU8::new(0);
+
+/// QMX hâlâ USB'de mi. Ses arayüzü açılamadan koparsa sürücülerden "çıkarıldı"
+/// olayı gelmiyor; o yüzden adres listesine bakılır.
+pub fn qmx_present() -> bool {
+    let addr = QMX_ADDR.load(Ordering::SeqCst);
+    let mut list = [0u8; 10];
+    let mut n = 0i32;
+    let r = unsafe { x::usb_host_device_addr_list_fill(list.len() as _, list.as_mut_ptr(), &mut n) };
+    // Liste okunamadıysa bağlantıyı boş yere kesme
+    r != 0 || (addr != 0 && list[..(n.max(0) as usize).min(list.len())].contains(&addr))
 }
 
 static EV_TX: OnceLock<Mutex<Sender<Ev>>> = OnceLock::new();
@@ -100,12 +121,24 @@ pub fn kick_port() {
 
 unsafe extern "C" fn new_dev_cb(dev: x::usb_device_handle_t) {
     let mut dd: *const x::usb_device_desc_t = core::ptr::null();
-    let (mut vid, mut pid) = (0, 0);
+    let (mut vid, mut pid, mut class) = (0, 0, 0);
     if x::usb_host_get_device_descriptor(dev, &mut dd) == 0 && !dd.is_null() {
         vid = (*dd).__bindgen_anon_1.idVendor;
         pid = (*dd).__bindgen_anon_1.idProduct;
-        x::usb_print_device_descriptor(dd);
+        class = (*dd).__bindgen_anon_1.bDeviceClass;
     }
+    if (vid, pid) != (VID, PID) {
+        info!("USB aygıtı QMX değil: {vid:04X}:{pid:04X}, sınıf {class}");
+        if class == 9 {
+            HUB.store(true, Ordering::Relaxed);
+        }
+        return;
+    }
+    let mut di: x::usb_device_info_t = core::mem::zeroed();
+    if x::usb_host_device_info(dev, &mut di) == 0 {
+        QMX_ADDR.store(di.dev_addr, Ordering::SeqCst);
+    }
+    x::usb_print_device_descriptor(dd);
     let mut cd: *const x::usb_config_desc_t = core::ptr::null();
     if x::usb_host_get_active_config_descriptor(dev, &mut cd) == 0 && !cd.is_null() {
         x::usb_print_config_descriptor(cd, None);
@@ -172,8 +205,11 @@ impl Cat {
     pub fn open(iface: u8) -> Result<Self, EspError> {
         unsafe {
             let mut oc: x::cdc_acm_host_open_config_t = core::mem::zeroed();
+            oc.vid = VID;
+            oc.pid = PID;
             oc.interface_idx = iface;
-            oc.connection_timeout_ms = 1000;
+            // Aygıtın takılı olduğu önceden bilinir; uzun beklemek ekranı dondurur
+            oc.connection_timeout_ms = 60;
             oc.out_buffer_size = 64;
             oc.in_buffer_size = 64;
             oc.event_cb = Some(cdc_event_cb);
@@ -218,6 +254,8 @@ pub struct IqStats {
     /// I ile Q arasındaki ilinti: ~1 ise iki kanal aynı (I/Q değil, düz ses)
     pub corr: f32,
     pub running: bool,
+    /// Okuyucunun çekirdekte harcadığı zaman (%); kalanı FT8 çözücünündür
+    pub load: u32,
 }
 
 pub struct IqStream {
@@ -241,10 +279,23 @@ impl IqStream {
             dc.callback = Some(uac_device_cb);
             let mut h: x::uac_host_device_handle_t = null_mut();
             esp!(x::uac_host_device_open(&dc, &mut h))?;
-            x::uac_host_printf_device_param(h);
+            // Hata olursa aygıt açık kalmasın; yoksa yeniden denenemez
+            Self::start(h, stats).inspect_err(|_| {
+                x::uac_host_device_stop(h);
+                x::uac_host_device_close(h);
+            })
+        }
+    }
 
+    unsafe fn start(h: x::uac_host_device_handle_t, stats: Arc<Mutex<IqStats>>) -> anyhow::Result<Self> {
+        {
             let mut info: x::uac_host_dev_info_t = core::mem::zeroed();
             esp!(x::uac_host_get_device_info(h, &mut info))?;
+            // Hub'da mikrofonlu bir ses kartı da olabilir
+            if (info.VID, info.PID) != (VID, PID) {
+                anyhow::bail!("ses aygıtı QMX değil: {:04X}:{:04X}", info.VID, info.PID);
+            }
+            x::uac_host_printf_device_param(h);
 
             // Uygun alternatif ayarı bul (48 kHz tercih)
             let mut chosen: Option<(u8, u8, u8, u32)> = None;
@@ -293,7 +344,12 @@ impl IqStream {
             stats.lock().unwrap().format = format;
             // Çekirdek 1, yüksek öncelik: ses akışı hiç beklememeli
             crate::task::spawn(c"iq_read", 12 * 1024, 6, esp_idf_svc::hal::cpu::Core::Core1, move || {
-                reader(hu, ch as usize, sub as usize, st, stats)
+                let read = move |buf: &mut [u8]| {
+                    let mut got = 0u32;
+                    let r = x::uac_host_device_read(hu as x::uac_host_device_handle_t, buf.as_mut_ptr(), buf.len() as u32, &mut got, 50);
+                    (r, got)
+                };
+                reader(read, ch as usize, sub as usize, st, stats)
             })?;
             Ok(Self { h: hu, stop })
         }
@@ -323,11 +379,12 @@ fn db(x: f64) -> f32 {
     (10.0 * (x.max(1e-20)).log10()) as f32
 }
 
-fn reader(h: usize, ch: usize, sub: usize, stop: Arc<AtomicBool>, stats: Arc<Mutex<IqStats>>) {
+fn reader(mut read: impl FnMut(&mut [u8]) -> (i32, u32), ch: usize, sub: usize, stop: Arc<AtomicBool>, stats: Arc<Mutex<IqStats>>) {
     let frame = ch * sub;
     let mut buf = vec![0u8; frame * 480]; // 10 ms
     let (mut n, mut si, mut sq, mut siq) = (0u64, 0f64, 0f64, 0f64);
     let mut t0 = Instant::now();
+    let mut idle = Duration::ZERO;
     let mut an = crate::dsp::Analyzer::new();
     // Ayar frekansının LO'ya göre konumu: 12000, CW'de 12000 + CW offset
     let if_of = || crate::dsp::IF_HZ.load(Ordering::Relaxed);
@@ -364,45 +421,44 @@ fn reader(h: usize, ch: usize, sub: usize, stop: Arc<AtomicBool>, stats: Arc<Mut
             zdec = (zoom > 1).then(|| crate::audio::Decim::new(center, zoom as usize));
             an.set_zoom(zoom, if zoom > 1 { center } else { 0.0 });
         }
-        let mut got: u32 = 0;
-        let r = unsafe {
-            x::uac_host_device_read(
-                h as x::uac_host_device_handle_t,
-                buf.as_mut_ptr(),
-                buf.len() as u32,
-                &mut got,
-                50,
-            )
-        };
+        let w0 = Instant::now();
+        let (r, got) = read(&mut buf);
+        idle += w0.elapsed();
         if r != 0 && r != esp_idf_svc::sys::ESP_ERR_TIMEOUT {
             std::thread::sleep(Duration::from_millis(20));
         }
+        // Ölçüm toplamları blok içinde f32: işlemcinin f64 birimi yok, her örnekte
+        // f64 kullanmak çekirdeğin önemli bir bölümünü yiyordu
+        let (mut bi, mut bq, mut biq) = (0f32, 0f32, 0f32);
         for f in buf[..got as usize - got as usize % frame].chunks_exact(frame) {
-            let i = sample(&f[..sub], sub) as f64;
-            let q = if ch > 1 { sample(&f[sub..2 * sub], sub) as f64 } else { 0.0 };
+            let i = sample(&f[..sub], sub);
+            let q = if ch > 1 { sample(&f[sub..2 * sub], sub) } else { 0.0 };
             match zdec.as_mut() {
                 Some(z) => {
-                    if let Some((zi, zq)) = z.push(i as f32, q as f32) {
+                    if let Some((zi, zq)) = z.push(i, q) {
                         an.push(zi, zq);
                     }
                 }
-                None => an.push(i as f32, q as f32),
+                None => an.push(i, q),
             }
             if cw_on {
-                if let Some(a) = cw_demod.push(i as f32, q as f32) {
+                if let Some(a) = cw_demod.push(i, q) {
                     cw_dec.push(a);
                 }
             }
             if ft8_on {
-                if let Some(a) = ft8_demod.push(i as f32, q as f32) {
+                if let Some(a) = ft8_demod.push(i, q) {
                     ft8_buf.push(a);
                 }
             }
-            si += i * i;
-            sq += q * q;
-            siq += i * q;
+            bi += i * i;
+            bq += q * q;
+            biq += i * q;
             n += 1;
         }
+        si += bi as f64;
+        sq += bq as f64;
+        siq += biq as f64;
         // FT8 sesini (zaman damgasıyla) çözücü görevine gönder
         // 50 ms'lik parçalar (kuyrukta 64 parça = 3.2 sn tampon)
         if ft8_on && ft8_buf.len() >= 600 {
@@ -434,6 +490,7 @@ fn reader(h: usize, ch: usize, sub: usize, stop: Arc<AtomicBool>, stats: Arc<Mut
             let mut s = stats.lock().unwrap();
             s.rate = n as f32 / dt;
             s.running = n > 0;
+            s.load = 100 - (idle.as_secs_f32() / dt * 100.0).min(100.0) as u32;
             if n > 0 {
                 s.i_dbfs = db(si / n as f64);
                 s.q_dbfs = db(sq / n as f64);
@@ -443,6 +500,7 @@ fn reader(h: usize, ch: usize, sub: usize, stop: Arc<AtomicBool>, stats: Arc<Mut
                 "I/Q: {:.0} örnek/s, I {:.1} dBFS, Q {:.1} dBFS, ilinti {:.2}",
                 s.rate, s.i_dbfs, s.q_dbfs, s.corr
             );
+            idle = Duration::ZERO;
             (n, si, sq, siq) = (0, 0.0, 0.0, 0.0);
             t0 = Instant::now();
         }

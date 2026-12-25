@@ -9,8 +9,8 @@ $ErrorActionPreference = "Stop"
 Set-Location (Split-Path $PSScriptRoot -Parent)
 . "$env:USERPROFILE\export-esp.ps1"
 
-$elf = "D:\qpb\xtensa-esp32s3-espidf\release\qmxpan"
-$bin = "D:\qpb\qmxpan.bin"
+$elf = "C:\qpb-se\xtensa-esp32s3-espidf\release\qmxpan"
+$bin = "C:\qpb-se\qmxpan.bin"
 
 if (-not $DerlemeYok) {
     cargo build --release

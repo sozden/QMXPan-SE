@@ -14,7 +14,6 @@ mod cw;
 mod dsp;
 #[cfg(feature = "online")]
 mod dx;
-mod fonts;
 mod ft8;
 mod morse;
 mod gfx;
@@ -28,6 +27,7 @@ mod settings;
 mod shared;
 #[cfg(feature = "online")]
 mod solar;
+mod popups;
 mod task;
 mod touch;
 mod ui;
@@ -42,12 +42,15 @@ use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::hal::units::Hertz;
 use log::{info, warn};
 
+use popups::{KeypadHit, MemHit, MemOp, MenuItem, Pop, SettingsHit, StationHit};
+use ui::TopHit;
 use usb::{Cat, Ev, IqStats, IqStream};
 
 fn main() -> anyhow::Result<()> {
     esp_idf_svc::sys::link_patches();
     esp_idf_svc::log::EspLogger::initialize_default();
     info!("QMXPan {} ({}) başlıyor", env!("CARGO_PKG_VERSION"), shared::EDITION);
+    info!("Yeniden başlama nedeni: {}", unsafe { esp_idf_svc::sys::esp_reset_reason() });
 
     // Ana döngü (ekran/dokunma/CAT) varsayılan 1 önceliğinde kalırsa öncelik
     // 5'teki her iş parçacığı onu bekletir; 4'e çıkar
@@ -68,16 +71,23 @@ fn main() -> anyhow::Result<()> {
     // RGB kesmesi PSRAM'deki görüntüyü okumaya çalışıp kartı çökertiyor.
     shared::mark_valid();
     let mut fb = lcd::init()?;
-    let mut ui = ui::Ui::new(&mut fb);
-
     let nvs_part = esp_idf_svc::nvs::EspDefaultNvsPartition::take()?;
     let band_mem = bands::Memory::new(nvs_part.clone());
     let set_store = settings::Store::new(nvs_part.clone());
-    ui.apply_settings(set_store.load());
+    let set = set_store.load();
+    // Açılış ekranı; kart hazırlanırken görünür
+    gfx::set_skin(set.skin);
+    popups::draw_splash(&mut fb);
+    let splash = Instant::now();
+    let mut ui = ui::Ui::new();
+    ui.apply_settings(set);
     shared::load(nvs_part.clone());
-    let mut settings_open = false;
-    // İstasyon penceresi (çağrı işareti ve elle saat) ve düzenlenen değerler
-    let mut station_open = false;
+    let mut slots = bands::Slots::new(nvs_part.clone());
+    // Açık pencere, tuş takımında yazılan metin, hafıza işlemi
+    let mut pop = Pop::None;
+    let mut typed = String::new();
+    let mut mem_op = MemOp::Recall;
+    // İstasyon penceresinde düzenlenen değerler (çağrı işareti ve elle saat)
     let mut st_call = String::new();
     let (mut st_hh, mut st_mm) = (0u32, 0u32);
     // Şelale alanındaki panel (CW metni / FT8 listesi) ve en son çizilen içerik
@@ -102,8 +112,10 @@ fn main() -> anyhow::Result<()> {
             nvs_part.clone(),
         );
     }
-    let mut band_popup = false;
-    // S-metre (dBFS, geçiş bandındaki en güçlü bin; hızlı yükselir, yavaş düşer)
+    // QMX'in kendi S-metresi (SM; dBm) ve son okunduğu an
+    let mut qmx_sm: Option<(f32, Instant)> = None;
+    let mut last_sm = Instant::now();
+    // Yedek S-metre (dBFS, geçiş bandındaki en güçlü bin; hızlı yükselir, yavaş düşer)
     let mut smeter: Option<f32> = None;
 
     let events = usb::start()?;
@@ -119,6 +131,8 @@ fn main() -> anyhow::Result<()> {
     // Üst şeritte birkaç saniye gösterilen uyarı
     let mut notice: Option<(String, Instant)> = None;
     let mut last_kick = Instant::now();
+    let (mut last_present, mut absent) = (Instant::now(), 0u32);
+    let mut last_mem = Instant::now();
     let mut kicks = 0u32;
 
     let mut dial: Option<u64> = None;
@@ -131,7 +145,7 @@ fn main() -> anyhow::Result<()> {
     let mut scale_for: Option<Option<u64>> = None;
     let mut last_seq = 0u32;
     // Sürükleme: parmak spektrum/şelaledeyken son x; bırakınca o frekansa gidilir
-    let mut drag_x: Option<u16> = None;
+    let mut drag_x: Option<i32> = None;
     let mut drag_start: Option<(i32, i32)> = None;
     let mut pressed = false;
     // Bir pencereyi kapatan dokunuş, parmak kalkana kadar başka iş yapmasın
@@ -150,27 +164,49 @@ fn main() -> anyhow::Result<()> {
     let mut prop: Option<prop::Prop> = None;
     // Alt sayfa açık mı (METERS ya da PROPAGATION) ve hangisi
     let mut meters_open = false;
+    let mut goto_sub: Option<meters::Tab> = None;
+    // Web'den gelen dokunuşun bırakılması bir sonraki turda işlenir
+    let mut tap_release = false;
+    let mut ip_shown = String::new();
     let mut sub_tab = meters::Tab::Meters;
     let mut last_meter_poll = Instant::now();
-    let mut tx_on = false;
-    let mut tx_pwr: Option<f32> = None;
-    let mut tx_swr: Option<f32> = None;
+    let mut txm = meters::TxMeter::new();
     let mut tx_raw: (Option<String>, Option<String>, Option<String>) = (None, None, None);
 
     // Başarım ölçümü
     let mut frames = 0u32;
+    let (mut t_cat, mut t_touch, mut t_head, mut spectra) = (0u64, 0u64, 0u64, 0u32);
     let mut draw_us = 0u64;
     let mut perf_t = Instant::now();
     let mut loop_t = Instant::now();
     let mut max_gap_ms = 0u32;
     let boot = Instant::now();
     let mut last_peaks = Instant::now();
+    // Açılacak ses arayüzleri: (adres, arayüz, kaçıncı deneme, ne zaman).
+    // Hub'da QMX'ten başka ses aygıtı da olabilir
+    let mut iq_retry: Vec<(u8, u8, u8, Instant)> = Vec::new();
+    // FT8 şelalesinden önceki büyütme
+    let mut zoom_back: Option<u32> = None;
+    // Sessiz kopmadan kalmış olabilecek CAT ve I/Q tutamaçları var
+    let mut stale = false;
+    // Dokunarak ayarın adımı: None = moda göre (snap_step)
+    let mut step: Option<u64> = None;
+
+    std::thread::sleep(Duration::from_millis(2500).saturating_sub(splash.elapsed()));
+    ui.repaint(&mut fb);
+    ui.set_panel(&mut fb, panel);
+    ui.draw_keys(&mut fb, &[]);
 
     loop {
         // OTA bitti ya da WiFi ayarı değişti: QMX'i düzgünce bırakıp yeniden başla
         if shared::RESTART.load(std::sync::atomic::Ordering::SeqCst) {
-            info!("Yeniden başlatılıyor: önce QMX bağlantısı kapatılıyor");
+            info!("Yeniden başlatılıyor: önce QMX kapatılıyor (PS0)");
             if let Some(c) = cat.take() {
+                // Açık kalan QMX'in USB'si takılıyor ve 12 V kapat-aç istiyordu;
+                // kapatılırsa kart açıldıktan sonra VOL'e uzun basmak yeter
+                let _ = c.send("PS0;");
+                FreeRtos::delay_ms(800);
+                shared::save_qmx_off(nvs_part.clone(), true);
                 c.close();
             }
             if let Some(s) = iq.take() {
@@ -186,25 +222,39 @@ fn main() -> anyhow::Result<()> {
             match ev {
                 Ev::NewDev(vid, pid) => {
                     info!("USB aygıtı takıldı: {vid:04X}:{pid:04X}");
+                    if core::mem::take(&mut stale) {
+                        // Sessiz kopmadan kalan tutamaçlar: açık dururlarsa CAT yeniden aranmaz
+                        if let Some(c) = cat.take() {
+                            warn!("Eski CAT bağlantısı kapatılıyor");
+                            c.close();
+                            usb::CAT_RX.lock().unwrap().clear();
+                        }
+                        if let Some(s) = iq.take() {
+                            warn!("Eski I/Q akışı kapatılıyor");
+                            s.close();
+                        }
+                    }
                     dev = Some((vid, pid));
+                    if shared::QMX_OFF.load(std::sync::atomic::Ordering::SeqCst) {
+                        shared::save_qmx_off(nvs_part.clone(), false);
+                    }
                     cat_retry = Some(Instant::now() + Duration::from_millis(1500));
                 }
                 Ev::UacRx { addr, iface } => {
-                    audio_ifaces.push(iface);
-                    match IqStream::open(addr, iface, stats.clone()) {
-                        Ok(s) => iq = Some(s),
-                        Err(e) => warn!("I/Q akışı açılamadı: {e} (boş iç RAM {} B)", free_internal()),
-                    }
+                    iq_retry.push((addr, iface, 0, Instant::now()));
                 }
                 Ev::UacGone(h) => {
                     if iq.as_ref().is_some_and(|s| s.handle() == h) {
                         iq.take().unwrap().close();
                     }
                     info!("Ses arayüzü çıkarıldı");
+                    iq_retry.clear();
                     *stats.lock().unwrap() = IqStats::default();
                     audio_ifaces.clear();
                     dev = None;
                     dial = None;
+                    qmx_sm = None;
+                    txm = meters::TxMeter::new();
                 }
                 Ev::CdcGone(h) => {
                     if cat.as_ref().is_some_and(|c| c.handle() == h) {
@@ -216,15 +266,67 @@ fn main() -> anyhow::Result<()> {
             }
         }
 
+        // I/Q akışını aç; olmazsa (bellek anlık azalmış olabilir) birkaç kez yeniden dene
+        if let Some(k) = iq_retry.iter().position(|r| Instant::now() >= r.3) {
+            let (addr, iface, n, _) = iq_retry.remove(k);
+            match IqStream::open(addr, iface, stats.clone()) {
+                Ok(s) => {
+                    audio_ifaces.push(iface);
+                    iq = Some(s)
+                }
+                Err(e) => {
+                    warn!("I/Q akışı açılamadı ({}. deneme): {e:#} (boş iç RAM {} B)", n + 1, free_internal());
+                    if n < 4 && !e.to_string().starts_with("ses aygıtı") {
+                        iq_retry.push((addr, iface, n + 1, Instant::now() + Duration::from_secs(2)));
+                    }
+                }
+            }
+        }
+
         // QMX yokken USB portu 6 sn'de bir kapatılıp açılır: başarısız bir tanıma
         // denemesinden sonra port, QMX kapatılıp açılsa bile yeni bağlantıyı görmüyor
-        if dev.is_none() && boot.elapsed() >= Duration::from_secs(8) && last_kick.elapsed() >= Duration::from_secs(6) {
+        // (hub varsa seyrek: her seferinde hub'daki bütün aygıtlar yeniden tanınıyor)
+        let kick_s = if usb::HUB.load(std::sync::atomic::Ordering::Relaxed) { 25 } else { 6 };
+        if dev.is_none() && boot.elapsed() >= Duration::from_secs(8) && last_kick.elapsed() >= Duration::from_secs(kick_s) {
             last_kick = Instant::now();
             kicks += 1;
             if kicks % 10 == 1 {
                 info!("QMX yok: USB portu yeniden açılıyor ({kicks}. kez)");
             }
             usb::kick_port();
+        }
+
+        // Tanı: iç bellek (USB ve WiFi buradan pay alır; biterse QMX bağlanamaz)
+        if last_mem.elapsed() >= Duration::from_secs(if boot.elapsed().as_secs() < 120 { 5 } else { 60 }) {
+            last_mem = Instant::now();
+            let (free, big) = unsafe {
+                use esp_idf_svc::sys::*;
+                let c = MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA;
+                (heap_caps_get_free_size(c), heap_caps_get_largest_free_block(c))
+            };
+            let (pf, pb) = unsafe {
+                use esp_idf_svc::sys::*;
+                (heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024, heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) / 1024)
+            };
+            info!("Bellek: iç DMA {free} B, en büyük blok {big} B, PSRAM {pf} KB, en büyük blok {pb} KB, port tazeleme {kicks}");
+        }
+
+        // QMX sessizce kopmuş olabilir: takılı sanılırsa port da tazelenmiyor
+        if dev.is_some() && last_present.elapsed() >= Duration::from_secs(1) {
+            last_present = Instant::now();
+            absent = if usb::qmx_present() { 0 } else { absent + 1 };
+            if absent >= 3 {
+                warn!("QMX USB'den koptu");
+                stale = true;
+                iq_retry.clear();
+                absent = 0;
+                dev = None;
+                dial = None;
+                qmx_sm = None;
+                txm = meters::TxMeter::new();
+                cat_retry = None;
+                last_kick = Instant::now();
+            }
         }
 
         // CAT portunu bul ve I/Q modunu aç
@@ -240,9 +342,15 @@ fn main() -> anyhow::Result<()> {
                     break;
                 }
             }
+            // Bir kez denemek yetmeyebilir (QMX yeni açılıyor, USB kanalı dolu)
+            if cat.is_none() && dev.is_some() {
+                warn!("CAT portu açılamadı, 3 sn sonra yeniden denenecek");
+                cat_retry = Some(Instant::now() + Duration::from_secs(3));
+            }
         }
 
         // Frekans ve modu yarım saniyede bir sor
+        let t_cat0 = Instant::now();
         if let Some(c) = cat.as_ref() {
             if last_poll.elapsed() >= Duration::from_millis(500) {
                 last_poll = Instant::now();
@@ -252,9 +360,9 @@ fn main() -> anyhow::Result<()> {
                 // CW offset'i sor (QMX'in menüsünden değiştirilebilir)
                 let is_cw = mode.starts_with("CW");
                 let q = match polls % 10 {
-                    0 => "FA;MD;Q9;FW;",
-                    5 if is_cw => "FA;MD;MMCW|CW offset;",
-                    _ => "FA;MD;",
+                    0 => "FA;MD;TQ;Q9;FW;",
+                    5 if is_cw => "FA;MD;TQ;MMCW|CW offset;",
+                    _ => "FA;MD;TQ;",
                 };
                 let _ = c.send(q);
             }
@@ -300,11 +408,25 @@ fn main() -> anyhow::Result<()> {
             }
             fw = fw_raw.and_then(|v| v.trim().parse::<u32>().ok()).filter(|&w| (50..=10_000).contains(&w));
 
-            // METERS açıkken gönderim durumu, güç ve SWR 5 kez/sn sorulur.
+            // S-metre (SM; 0 = −127 dBm, 1 dB adım) 4 kez/s. İbre gibi: anında
+            // yükselir, yavaş düşer. Gönderirken güç ve SWR 5 kez/s sorulur.
             // Yanıtlar okununca tampondan silinir: eski değer yeniden okunmasın.
-            if meters_open && sub_tab == meters::Tab::Meters && last_meter_poll.elapsed() >= Duration::from_millis(200) {
+            let tx_shown = txm.shown(Instant::now());
+            if !tx_shown && last_sm.elapsed() >= Duration::from_millis(250) {
+                last_sm = Instant::now();
+                let _ = c.send("SM;");
+            }
+            if let Some(v) = cat_take("SM").and_then(|v| v.trim().parse::<u32>().ok()).filter(|&v| v < 200) {
+                let v = v as f32 - 127.0;
+                let v = match qmx_sm {
+                    Some((s, _)) if v < s => s + (v - s) * 0.4,
+                    _ => v,
+                };
+                qmx_sm = Some((v, Instant::now()));
+            }
+            if tx_shown && last_meter_poll.elapsed() >= Duration::from_millis(200) {
                 last_meter_poll = Instant::now();
-                let _ = c.send("TQ;PC;SW;");
+                let _ = c.send("SW;PC;TQ;");
             }
             let raw = (cat_take("TQ"), cat_take("PC"), cat_take("SW"));
             if raw.0.is_some() || raw.1.is_some() || raw.2.is_some() {
@@ -313,16 +435,21 @@ fn main() -> anyhow::Result<()> {
                     tx_raw = raw.clone();
                 }
                 if let Some(t) = &raw.0 {
-                    tx_on = t.trim() == "1";
+                    txm.set_on(t.trim() == "1", Instant::now());
+                    if txm.shown(Instant::now()) != tx_shown {
+                        last_hdr = Instant::now() - Duration::from_secs(1);
+                    }
                 }
+                // PC onda bir W, SW yüzde bir (QMX+ 1_04_015'te doğrulandı)
                 if let Some(v) = raw.1 {
-                    tx_pwr = v.trim().parse::<f32>().ok().filter(|p| (0.0..=20.0).contains(p));
+                    txm.set_pwr(scaled(&v, 10.0).filter(|p| (0.0..=20.0).contains(p)), Instant::now());
                 }
                 if let Some(v) = raw.2 {
-                    tx_swr = v.trim().parse::<f32>().ok().filter(|s| *s >= 1.0);
+                    txm.set_swr(scaled(&v, 100.0).filter(|s| (1.0..100.0).contains(s)));
                 }
             }
         }
+        t_cat += t_cat0.elapsed().as_micros() as u64;
         // CW'de QMX, LO'yu CW offset kadar daha aşağı koyar: ayar frekansı
         // ana bantta 12000 + CW offset'tedir (diğer modlarda 12000)
         let if_hz = ui::LO_OFFSET + if mode.starts_with("CW") { cw_offset as i64 } else { 0 };
@@ -339,296 +466,389 @@ fn main() -> anyhow::Result<()> {
         let mut want_zoom: Option<u32> = None;
         match shared::GOTO.swap(0, std::sync::atomic::Ordering::SeqCst) {
             1 if meters_open => close_sub = true,
-            g @ (2 | 3) => {
-                if !meters_open {
-                    if band_popup || settings_open || station_open {
-                        band_popup = false;
-                        settings_open = false;
-                        station_open = false;
-                        ui.set_spectrum_hidden(false);
-                    }
-                    meters_open = true;
-                    ui.suspend();
-                }
-                sub_tab = if g == 3 { meters::Tab::Prop } else { meters::Tab::Meters };
-                open_sub(&mut fb, sub_tab, &mut meters, &mut prop);
-            }
+            g @ (2 | 3) => goto_sub = Some(if g == 3 { meters::Tab::Prop } else { meters::Tab::Meters }),
             _ => {}
         }
 
-        // Dokunma: üst şeritte mod düğmeleri ve frekans (band penceresi);
-        // spektrum/şelalede sürükleyip bırakınca ayar
-        if let Some(t) = tp.as_mut() {
-            match t.poll(&mut i2c) {
-                Some(Some((x, y))) if meters_open => {
-                    let tab = if pressed { None } else { meters::tab_at(x as i32, y as i32) };
-                    match tab {
-                        Some(t @ (meters::Tab::Meters | meters::Tab::Prop)) if t != sub_tab => {
-                            info!("Sayfa: {t:?}");
-                            sub_tab = t;
-                            open_sub(&mut fb, sub_tab, &mut meters, &mut prop);
-                        }
-                        _ => {}
-                    }
-                    if tab == Some(meters::Tab::Back) {
+        // Dokunma: üst şerit ve tuşlar pencereleri açar; spektrum/şelalede
+        // sürükleyip bırakınca ayar. Web'den gelen dokunuş da aynı yoldan geçer.
+        let t_touch0 = Instant::now();
+        let mut open: Option<Pop> = None;
+        let mut close = false;
+        let mut redraw = false;
+        let mut reskin = false;
+        // Gidilecek frekans ve (verildiyse) QMX mod kodu
+        let mut tune: Option<(u64, Option<u8>)> = None;
+        let ev = if tap_release {
+            tap_release = false;
+            Some(None)
+        } else {
+            match shared::TAP.swap(u32::MAX, std::sync::atomic::Ordering::SeqCst) {
+                u32::MAX => tp
+                    .as_mut()
+                    .and_then(|t| t.poll(&mut i2c))
+                    .map(|p| p.map(|(x, y)| (x as i32, y as i32))),
+                v => {
+                    tap_release = true;
+                    pressed = false;
+                    swallow = false;
+                    Some(Some(((v >> 16) as i32, (v & 0xFFFF) as i32)))
+                }
+            }
+        };
+        match ev {
+            Some(Some((x, y))) if meters_open => {
+                match meters::tab_at(x, y).filter(|_| !pressed) {
+                    Some(meters::Tab::Back) => {
                         close_sub = true;
                         swallow = true;
                     }
-                    pressed = true;
+                    Some(t) if t != sub_tab => {
+                        info!("Sayfa: {t:?}");
+                        sub_tab = t;
+                        open_sub(&mut fb, &mut ui, sub_tab, &mut meters, &mut prop);
+                    }
+                    _ => {}
                 }
-                Some(Some((x, y))) if station_open => {
-                    if !pressed {
-                        let mut close = false;
-                        match ui::station_hit(x as i32, y as i32) {
-                            ui::StationHit::Key(ch) if st_call.len() < 12 => st_call.push(ch),
-                            ui::StationHit::Del => {
-                                st_call.pop();
+                pressed = true;
+            }
+            Some(Some(_)) if swallow || (pop != Pop::None && pressed) => pressed = true,
+            Some(Some((x, y))) if pop != Pop::None => {
+                pressed = true;
+                if popups::closes(pop, x, y) {
+                    close = true;
+                    // Başka bir pencerenin tuşuna basıldıysa doğrudan o açılır
+                    open = match ui::key_at(x, y) {
+                        _ if pop == Pop::Display => None,
+                        Some(ui::Key::Band) if pop != Pop::Band => Some(Pop::Band),
+                        Some(ui::Key::Mode) if pop != Pop::Mode => Some(Pop::Mode),
+                        Some(ui::Key::Menu) if pop != Pop::Menu => Some(Pop::Menu),
+                        _ => None,
+                    };
+                } else {
+                    match pop {
+                        Pop::Menu => match popups::menu_hit(x, y) {
+                            Some(MenuItem::Meters) => goto_sub = Some(meters::Tab::Meters),
+                            Some(MenuItem::Prop) => goto_sub = Some(meters::Tab::Prop),
+                            Some(MenuItem::Keypad) => open = Some(Pop::Keypad),
+                            Some(MenuItem::Memory) => open = Some(Pop::Memory),
+                            Some(MenuItem::Display) => open = Some(Pop::Display),
+                            Some(MenuItem::Station) => open = Some(Pop::Station),
+                            Some(MenuItem::About) => open = Some(Pop::About),
+                            None => {}
+                        },
+                        Pop::Band => match popups::band_hit(x, y) {
+                            Some(popups::BAND_KEYPAD) => open = Some(Pop::Keypad),
+                            Some(i) => {
+                                info!("Band {} m", bands::BANDS[i].name);
+                                tune = Some((band_mem.get(i), None));
+                                close = true;
                             }
-                            ui::StationHit::Hour(up) => st_hh = (st_hh + if up { 1 } else { 23 }) % 24,
-                            ui::StationHit::Min(up) => st_mm = (st_mm + if up { 1 } else { 59 }) % 60,
-                            ui::StationHit::SetTime => {
-                                shared::set_manual_time(st_hh, st_mm);
-                                notice = Some((format!("Clock set to {st_hh:02}:{st_mm:02}:00 UTC"), Instant::now()));
-                                last_hdr = Instant::now() - Duration::from_secs(1);
+                            None => {}
+                        },
+                        Pop::Mode => {
+                            if let (Some(m), Some(c)) = (popups::mode_hit(x, y), cat.as_ref()) {
+                                info!("Mod: {m}");
+                                usb::CAT_RX.lock().unwrap().clear();
+                                let _ = c.send(&format!("MD{};MD;FW;", mode_code(m)));
+                                mode = m.to_string();
+                                fw = None;
+                                hold_mode_until = Instant::now() + Duration::from_millis(800);
+                                close = true;
                             }
-                            ui::StationHit::Save => {
-                                if st_call.is_empty() || shared::valid_call(&st_call) {
+                        }
+                        Pop::Keypad => match popups::keypad_hit(x, y) {
+                            Some(KeypadHit::Char('.')) if typed.contains('.') => {}
+                            Some(KeypadHit::Char(ch)) => {
+                                if typed.len() < 9 {
+                                    typed.push(ch);
+                                }
+                                redraw = true;
+                            }
+                            Some(KeypadHit::Del) => {
+                                typed.pop();
+                                redraw = true;
+                            }
+                            Some(KeypadHit::Clear) => {
+                                typed.clear();
+                                redraw = true;
+                            }
+                            Some(KeypadHit::Tune) => {
+                                if let Some(f) = popups::parse_freq(&typed) {
+                                    tune = Some((f, None));
+                                    close = true;
+                                }
+                            }
+                            Some(KeypadHit::Memories) => open = Some(Pop::Memory),
+                            None => {}
+                        },
+                        Pop::Memory => match popups::memory_hit(x, y) {
+                            Some(MemHit::Op(o)) => {
+                                mem_op = if mem_op == o { MemOp::Recall } else { o };
+                                redraw = true;
+                            }
+                            Some(MemHit::Slot(i)) => {
+                                match (mem_op, slots.list[i], dial) {
+                                    (MemOp::Recall, Some((f, m)), _) => {
+                                        tune = Some((f, (m > 0).then_some(m)));
+                                        close = true;
+                                    }
+                                    (MemOp::Erase, ..) => slots.set(i, None),
+                                    (_, _, Some(d)) => slots.set(i, Some((d, mode_code(&mode)))),
+                                    _ => {}
+                                }
+                                mem_op = MemOp::Recall;
+                                redraw = true;
+                            }
+                            None => {}
+                        },
+                        Pop::Display => {
+                            let mut s = ui.settings();
+                            match popups::settings_hit(x, y) {
+                                Some(SettingsHit::Step(i, up)) => s.step(i, up),
+                                Some(SettingsHit::Reset) => s = settings::Settings::default(),
+                                None => {}
+                            }
+                            if s != ui.settings() {
+                                reskin = ui.apply_settings(s);
+                                settings_dirty = Some(Instant::now());
+                                redraw = true;
+                            }
+                        }
+                        Pop::Station => {
+                            redraw = true;
+                            match popups::station_hit(x, y) {
+                                StationHit::Key(ch) if st_call.len() < 12 => st_call.push(ch),
+                                StationHit::Del => {
+                                    st_call.pop();
+                                }
+                                StationHit::Hour(up) => st_hh = (st_hh + if up { 1 } else { 23 }) % 24,
+                                StationHit::Min(up) => st_mm = (st_mm + if up { 1 } else { 59 }) % 60,
+                                StationHit::SetTime => {
+                                    shared::set_manual_time(st_hh, st_mm);
+                                    notice = Some((format!("Clock set to {st_hh:02}:{st_mm:02}:00 UTC"), Instant::now()));
+                                }
+                                StationHit::Save if st_call.is_empty() || shared::valid_call(&st_call) => {
                                     shared::save_call(nvs_part.clone(), &st_call);
                                     #[cfg(feature = "online")]
                                     dx::RELOAD.store(true, std::sync::atomic::Ordering::SeqCst);
                                     close = true;
-                                } else {
-                                    notice = Some(("Invalid callsign".into(), Instant::now()));
-                                    last_hdr = Instant::now() - Duration::from_secs(1);
                                 }
-                            }
-                            ui::StationHit::Cancel | ui::StationHit::Outside => close = true,
-                            _ => {}
-                        }
-                        if close {
-                            station_open = false;
-                            ui::clear_band_popup(&mut fb);
-                            ui.set_spectrum_hidden(false);
-                            ui.redraw_all();
-                            scale_for = None;
-                            cw_drawn = None;
-                            ft8_drawn = None;
-                            let p = panel;
-                            ui.set_panel(&mut fb, ui::Panel::None);
-                            ui.set_panel(&mut fb, p);
-                            swallow = true;
-                        } else {
-                            ui::draw_station(&mut fb, &st_call, st_hh, st_mm);
-                        }
-                    }
-                    pressed = true;
-                }
-                Some(Some((x, y))) if settings_open => {
-                    if !pressed {
-                        let mut s = ui.settings();
-                        match ui::settings_hit(x as i32, y as i32) {
-                            ui::SettingsHit::Step(i, up) => s.step(i, up),
-                            ui::SettingsHit::Reset => s = settings::Settings::default(),
-                            ui::SettingsHit::Station => {
-                                settings_open = false;
-                                station_open = true;
-                                open_station(&mut st_call, &mut st_hh, &mut st_mm);
-                                ui::draw_station(&mut fb, &st_call, st_hh, st_mm);
-                            }
-                            ui::SettingsHit::Inside => {}
-                            ui::SettingsHit::Outside => {
-                                settings_open = false;
-                                ui.set_spectrum_hidden(false);
-                                scale_for = None;
-                                swallow = true;
-                            }
-                        }
-                        if settings_open && s != ui.settings() {
-                            ui.apply_settings(s);
-                            ui::draw_settings(&mut fb, &s);
-                            settings_dirty = Some(Instant::now());
-                        }
-                    }
-                    pressed = true;
-                }
-                Some(Some((x, y))) if band_popup => {
-                    if !pressed {
-                        match ui::band_popup_hit(x as i32, y as i32) {
-                            Some(Some(ui::SET_BUTTON)) => {
-                                band_popup = false;
-                                ui::clear_band_popup(&mut fb);
-                                settings_open = true;
-                                ui.set_spectrum_hidden(true);
-                                ui::draw_settings(&mut fb, &ui.settings());
-                            }
-                            Some(Some(i)) => {
-                                if let (Some(c), Some(d)) = (cat.as_ref(), dial) {
-                                    // Ayrılan bandın frekansını hatırla
-                                    if let Some(cur) = bands::band_of(d) {
-                                        band_mem.set(cur, d);
-                                    }
-                                    let f = band_mem.get(i);
-                                    info!("Band {} m: {}", bands::BANDS[i].name, ui::fmt_freq(f));
-                                    usb::CAT_RX.lock().unwrap().clear();
-                                    let _ = c.send(&format!("FA{f:011};"));
-                                    dial = Some(f);
-                                    hold_dial_until = Instant::now() + Duration::from_millis(900);
-                                    band_check = Some((i, Instant::now()));
-                                    // Eski bandın şelalesi yeni frekanslarla karışmasın
-                                    ui.clear_waterfall(&mut fb);
-                                }
-                                band_popup = false;
-                            }
-                            Some(None) => {}
-                            None => band_popup = false,
-                        }
-                        if !band_popup && !settings_open {
-                            ui::clear_band_popup(&mut fb);
-                            ui.redraw_all();
-                            scale_for = None;
-                            cw_drawn = None;
-                            ft8_drawn = None;
-                            // Pencere şelale alanını sildi: panel düzenini yeniden kur
-                            let p = panel;
-                            ui.set_panel(&mut fb, ui::Panel::None);
-                            ui.set_panel(&mut fb, p);
-                        }
-                        swallow = true;
-                    }
-                    pressed = true;
-                }
-                Some(Some(_)) if swallow => pressed = true,
-                Some(Some((x, y))) => {
-                    if (ui::SPEC_Y..ui::WF_Y + ui::WF_H).contains(&(y as usize)) {
-                        if dial.is_some() {
-                            if drag_x.is_none() {
-                                drag_start = Some((x as i32, y as i32));
-                            }
-                            drag_x = Some(x);
-                            ui.set_cursor(Some(x as usize));
-                        }
-                    } else if !pressed {
-                        if let Some(k) = ui::key_at(x as i32, y as i32) {
-                            info!("Tuş: {k:?}");
-                            match k {
-                                ui::Key::Band if dial.is_some() => {
-                                    band_popup = true;
-                                    ui::draw_band_popup(&mut fb, dial.and_then(bands::band_of), band_mem.missing());
-                                }
-                                ui::Key::Menu => {
-                                    info!("Alt sayfa açıldı: {sub_tab:?}");
-                                    meters_open = true;
-                                    ui.suspend();
-                                    open_sub(&mut fb, sub_tab, &mut meters, &mut prop);
-                                    swallow = true;
-                                }
-                                ui::Key::Display => {
-                                    settings_open = true;
-                                    ui.set_spectrum_hidden(true);
-                                    ui::draw_settings(&mut fb, &ui.settings());
-                                }
-                                ui::Key::Zoom => {
-                                    // ×1 → ×2 → ×4 → ×8 → ×16 → ×1
-                                    let z = match ui.view().zoom {
-                                        1 => 2,
-                                        2 => 4,
-                                        4 => 8,
-                                        8 => 16,
-                                        _ => 1,
-                                    };
-                                    want_zoom = Some(z);
-                                }
-                                ui::Key::Cw | ui::Key::Ft8 => {
-                                    // CW ve FT8 aynı anda açık olmaz. FT8 tuşu üç durum
-                                    // arasında döner: liste → şelale + etiketler → kapalı.
-                                    let (np, nf) = match k {
-                                        ui::Key::Cw if panel == ui::Panel::Cw => (ui::Panel::None, 0),
-                                        ui::Key::Cw => (ui::Panel::Cw, 0),
-                                        _ => match ft8_mode {
-                                            0 => (ui::Panel::Ft8, 1),
-                                            1 => (ui::Panel::None, 2),
-                                            _ => (ui::Panel::None, 0),
-                                        },
-                                    };
-                                    // FT8 şelalesine geçerken ×16: ayarın 0..3 kHz üstü tüm ekranı kaplar
-                                    if nf == 2 && ui.view().zoom != 16 {
-                                        want_zoom = Some(16);
-                                    }
-                                    panel = np;
-                                    ft8_mode = nf;
-                                    cw::ON.store(panel == ui::Panel::Cw, std::sync::atomic::Ordering::Relaxed);
-                                    ft8::ON.store(ft8_mode > 0, std::sync::atomic::Ordering::Relaxed);
-                                    if panel == ui::Panel::Cw {
-                                        cw::TEXT.lock().unwrap().clear();
-                                    }
-                                    ui.set_panel(&mut fb, panel);
-                                    ui.set_ft8_key(match ft8_mode {
-                                        1 => "FT8 LIST",
-                                        2 => "FT8 WF",
-                                        _ => "FT8",
-                                    });
-                                    ui.draw_keys(&mut fb, &keys_active(panel, ft8_mode));
-                                    cw_drawn = None;
-                                    ft8_drawn = None;
-                                }
+                                StationHit::Save => notice = Some(("Invalid callsign".into(), Instant::now())),
+                                StationHit::Cancel => close = true,
                                 _ => {}
                             }
-                        } else if ui::utc_at(x as i32, y as i32) {
-                            station_open = true;
-                            ui.set_spectrum_hidden(true);
-                            open_station(&mut st_call, &mut st_hh, &mut st_mm);
-                            ui::draw_station(&mut fb, &st_call, st_hh, st_mm);
-                        } else if let (Some(m), Some(c)) =
-                            (ui::mode_chip_at(x as i32, y as i32), cat.as_ref())
-                        {
-                            let code = match m {
-                                "LSB" => 1,
-                                "USB" => 2,
-                                "CW" => 3,
-                                "AM" => 5,
-                                _ => 6,
-                            };
-                            info!("Mod: {m}");
-                            usb::CAT_RX.lock().unwrap().clear();
-                            let _ = c.send(&format!("MD{code};MD;FW;"));
-                            mode = m.to_string();
-                            fw = None;
-                            hold_mode_until = Instant::now() + Duration::from_millis(800);
+                        }
+                        Pop::About | Pop::None => {}
+                    }
+                }
+                last_hdr = Instant::now() - Duration::from_secs(1);
+            }
+            Some(Some((x, y))) => {
+                // FT8 listesinin üstü ayar alanı değildir
+                let tune_end = if panel == ui::Panel::Ft8 { ui::WF_Y } else { ui::WF_Y + ui::WF_H } as i32;
+                if (ui::SPEC_Y as i32..tune_end).contains(&y) {
+                    if dial.is_some() && (drag_x.is_some() || !pressed) {
+                        if drag_x.is_none() {
+                            drag_start = Some((x, y));
+                        }
+                        drag_x = Some(x);
+                        ui.set_cursor(Some(x as usize));
+                    }
+                } else if !pressed {
+                    match ui::top_at(x, y) {
+                        Some(TopHit::Freq) => open = Some(Pop::Keypad),
+                        Some(TopHit::Mode) => open = Some(Pop::Mode),
+                        // Son üç basamak: imleç 100 Hz → 10 Hz → 1 kHz → 100 Hz
+                        Some(TopHit::Step) => {
+                            step = Some(match step.unwrap_or(snap_step(&mode)) {
+                                100 => 10,
+                                10 => 1000,
+                                _ => 100,
+                            });
                             last_hdr = Instant::now() - Duration::from_secs(1);
-                        } else if ui::freq_area_at(x as i32, y as i32) && dial.is_some() {
-                            band_popup = true;
-                            ui::draw_band_popup(&mut fb, dial.and_then(bands::band_of), band_mem.missing());
+                        }
+                        Some(TopHit::Meter) => goto_sub = Some(meters::Tab::Meters),
+                        Some(TopHit::Clock) => open = Some(Pop::Station),
+                        None => {}
+                    }
+                    if let Some(k) = ui::key_at(x, y) {
+                        info!("Tuş: {k:?}");
+                        match k {
+                            ui::Key::Band => open = Some(Pop::Band),
+                            ui::Key::Mode => open = Some(Pop::Mode),
+                            ui::Key::Menu => open = Some(Pop::Menu),
+                            // ×1 → ×2 → ×4 → ×8 → ×16 → ×1
+                            ui::Key::Zoom => {
+                                let z = ui.view().zoom;
+                                want_zoom = Some(if z >= 16 { 1 } else { z * 2 });
+                            }
+                            ui::Key::Cw | ui::Key::Ft8 => {
+                                // CW ve FT8 aynı anda açık olmaz. FT8 tuşu üç durum
+                                // arasında döner: liste → şelale + etiketler → kapalı.
+                                (panel, ft8_mode) = match k {
+                                    ui::Key::Cw if panel == ui::Panel::Cw => (ui::Panel::None, 0),
+                                    ui::Key::Cw => (ui::Panel::Cw, 0),
+                                    _ => match ft8_mode {
+                                        0 => (ui::Panel::Ft8, 1),
+                                        1 => (ui::Panel::None, 2),
+                                        _ => (ui::Panel::None, 0),
+                                    },
+                                };
+                                // FT8 şelalesine geçerken ×16: ayarın 0..3 kHz üstü tüm ekranı kaplar
+                                // Şelaleden çıkınca önceki büyütmeye dönülür
+                                if ft8_mode == 2 {
+                                    zoom_back = Some(ui.view().zoom);
+                                    want_zoom = Some(16).filter(|z| *z != ui.view().zoom);
+                                } else if let Some(z) = zoom_back.take() {
+                                    want_zoom = Some(z).filter(|_| ui.view().zoom == 16 && z != 16);
+                                }
+                                cw::ON.store(panel == ui::Panel::Cw, std::sync::atomic::Ordering::Relaxed);
+                                ft8::ON.store(ft8_mode > 0, std::sync::atomic::Ordering::Relaxed);
+                                if panel == ui::Panel::Cw {
+                                    cw::TEXT.lock().unwrap().clear();
+                                }
+                                ui.set_panel(&mut fb, panel);
+                                ui.set_ft8_key(match ft8_mode {
+                                    1 => "list",
+                                    2 => "WF",
+                                    _ => "off",
+                                });
+                                ui.draw_keys(&mut fb, &keys_active(panel, ft8_mode, pop));
+                                cw_drawn = None;
+                                ft8_drawn = None;
+                            }
                         }
                     }
-                    pressed = true;
                 }
-                Some(None) => {
-                    pressed = false;
-                    swallow = false;
-                    let start = drag_start.take();
-                    if let (Some(x), Some(c), Some(d)) = (drag_x.take(), cat.as_ref(), dial) {
-                        let snap = match mode.as_str() {
-                            "CW" | "CW-R" => 10,
-                            "AM" | "FM" => 1000,
-                            _ => 100,
-                        };
-                        // Bir etikete kısa dokunuş: tam o istasyonun frekansına git
-                        let on_label = start
-                            .filter(|&(sx, _)| (sx - x as i32).abs() < 12)
-                            .and_then(|(sx, sy)| ui.label_at(sx, sy));
-                        let f = on_label
-                            .unwrap_or_else(|| (ui.view().x_to_freq(x as i32, d) + snap / 2) / snap * snap);
-                        info!("Dokunarak ayar: {}", ui::fmt_freq(f));
-                        usb::CAT_RX.lock().unwrap().clear();
-                        let _ = c.send(&format!("FA{f:011};"));
-                        dial = Some(f);
-                        hold_dial_until = Instant::now() + Duration::from_millis(700);
-                    }
-                    ui.set_cursor(None);
+                pressed = true;
+            }
+            Some(None) => {
+                pressed = false;
+                swallow = false;
+                let start = drag_start.take();
+                if let (Some(x), Some(d)) = (drag_x.take(), dial) {
+                    // Bir etikete kısa dokunuş: tam o istasyonun frekansına git
+                    let on_label = start
+                        .filter(|&(sx, _)| (sx - x).abs() < 12)
+                        .and_then(|(sx, sy)| ui.label_at(sx, sy));
+                    let f = on_label.unwrap_or_else(|| snap_freq(step.unwrap_or(snap_step(&mode)), ui.view().x_to_freq(x, d)));
+                    info!("Dokunarak ayar: {}", ui::fmt_freq(f));
+                    tune = Some((f, None));
                 }
-                None => {}
+                ui.set_cursor(None);
+            }
+            None => {}
+        }
+
+        // Tek yerden ayar: spektrum, band, tuş takımı ve hafızalar buraya gelir
+        if let (Some((f, md)), Some(c), Some(d)) = (tune, cat.as_ref(), dial) {
+            let (from, to) = (bands::band_of(d), bands::band_of(f));
+            usb::CAT_RX.lock().unwrap().clear();
+            let _ = match md {
+                Some(m) => c.send(&format!("FA{f:011};MD{m};MD;FW;")),
+                None => c.send(&format!("FA{f:011};")),
+            };
+            if let Some(m) = md {
+                mode = mode_name(&m.to_string()).to_string();
+                fw = None;
+                hold_mode_until = Instant::now() + Duration::from_millis(900);
+            }
+            dial = Some(f);
+            hold_dial_until = Instant::now() + Duration::from_millis(900);
+            last_hdr = Instant::now() - Duration::from_secs(1);
+            if from != to || d.abs_diff(f) > 48_000 {
+                // Ayrılan bandın frekansını hatırla; QMX'in geçip geçmediğine bakılır
+                if let Some(cur) = from {
+                    band_mem.set(cur, d);
+                }
+                band_check = to.map(|i| (i, Instant::now()));
+                // Eski bandın şelalesi ve tepeleri yeni frekanslarla karışmasın
+                ui.clear_waterfall(&mut fb);
+                ui.reset_peak();
             }
         }
+
+        // QMX bağlı değilken frekans ve mod pencereleri açılmaz
+        if dial.is_none() && matches!(open, Some(Pop::Band | Pop::Mode | Pop::Keypad | Pop::Memory)) {
+            open = None;
+            notice = Some(("Connect the QMX first".into(), Instant::now()));
+        }
+        if close || goto_sub.is_some() || open.is_some() {
+            if pop.hides() && open.is_none_or(|p| !p.hides()) && goto_sub.is_none() {
+                ui.clear_spectrum(&mut fb);
+            }
+            if pop.covers() && open.is_none_or(|p| !p.covers()) && goto_sub.is_none() {
+                // Pencerenin altındaki alanı ve panel düzenini yeniden kur
+                ui.set_covered(false);
+                ui.set_panel(&mut fb, ui::Panel::None);
+                ui.set_panel(&mut fb, panel);
+                ui.clear_waterfall(&mut fb);
+                cw_drawn = None;
+                ft8_drawn = None;
+            }
+            ui.set_spectrum_hidden(false);
+            scale_for = None;
+            swallow = true;
+            pop = Pop::None;
+            if goto_sub.is_none() {
+                ui.draw_keys(&mut fb, &keys_active(panel, ft8_mode, pop));
+            }
+        }
+        if let Some(p) = open {
+            info!("Pencere: {p:?}");
+            pop = p;
+            redraw = true;
+            typed.clear();
+            mem_op = MemOp::Recall;
+            ui.set_spectrum_hidden(p.hides());
+            ui.set_covered(p.covers());
+            ui.draw_keys(&mut fb, &keys_active(panel, ft8_mode, pop));
+            if p == Pop::Station {
+                open_station(&mut st_call, &mut st_hh, &mut st_mm);
+            }
+        }
+        if reskin {
+            // Renk düzeni değişti: her şey yeni renklerle baştan
+            ui.repaint(&mut fb);
+            ui.set_panel(&mut fb, panel);
+            cw_drawn = None;
+            ft8_drawn = None;
+        }
+        if redraw && pop != Pop::None {
+            let set = ui.settings();
+            ui.popup(&mut fb, pop.rows(), |l| match pop {
+                Pop::Menu => popups::draw_menu(l),
+                Pop::Band => {
+                    let freqs: Vec<u64> = (0..bands::BANDS.len())
+                        // Bulunulan bantta kayıt değil, o anki frekans
+                        .map(|i| dial.filter(|d| bands::band_of(*d) == Some(i)).unwrap_or_else(|| band_mem.get(i)))
+                        .collect();
+                    popups::draw_band(l, dial.and_then(bands::band_of), band_mem.missing(), &freqs)
+                }
+                Pop::Mode => popups::draw_mode(l, &mode, &filter_text(&mode, fw)),
+                Pop::About => popups::draw_about(l, &about_info()),
+                Pop::Keypad => popups::draw_keypad(l, &typed),
+                Pop::Memory => popups::draw_memory(l, &slots.list, mem_op, mode_name),
+                Pop::Display => popups::draw_settings(l, &set),
+                Pop::Station => popups::draw_station(l, &st_call, st_hh, st_mm),
+                Pop::None => {}
+            });
+            if pop == Pop::Display {
+                ui.take_bar();
+                popups::draw_settings_bar(&mut fb);
+            }
+        }
+        if let Some(t) = goto_sub.take() {
+            info!("Alt sayfa açıldı: {t:?}");
+            sub_tab = t;
+            meters_open = true;
+            ui.suspend();
+            ui.set_covered(true);
+            open_sub(&mut fb, &mut ui, sub_tab, &mut meters, &mut prop);
+            swallow = true;
+        }
+        t_touch += t_touch0.elapsed().as_micros() as u64;
 
         // Seçilen banda 1,5 sn içinde geçilmediyse QMX o bandı desteklemiyor:
         // işaretle (band penceresinde soluk) ve üst şeritte uyar
@@ -658,7 +878,7 @@ fn main() -> anyhow::Result<()> {
             dsp::ZOOM.store(z, std::sync::atomic::Ordering::Relaxed);
             ui.set_zoom(&mut fb, z);
             scale_for = None;
-            ui.draw_keys(&mut fb, &keys_active(panel, ft8_mode));
+            ui.draw_keys(&mut fb, &keys_active(panel, ft8_mode, pop));
             cw_drawn = None;
             ft8_drawn = None;
         }
@@ -684,9 +904,10 @@ fn main() -> anyhow::Result<()> {
         if close_sub && meters_open {
             info!("Alt sayfa kapandı");
             meters_open = false;
+            ui.set_covered(false);
             ui.repaint(&mut fb);
             ui.set_panel(&mut fb, panel);
-            ui.draw_keys(&mut fb, &keys_active(panel, ft8_mode));
+            ui.draw_keys(&mut fb, &keys_active(panel, ft8_mode, pop));
             scale_for = None;
             cw_drawn = None;
             ft8_drawn = None;
@@ -697,6 +918,7 @@ fn main() -> anyhow::Result<()> {
         let spec = {
             let s = dsp::SPECTRUM.lock().unwrap();
             (s.seq != last_seq && !s.db.is_empty()).then(|| {
+                spectra += s.seq.wrapping_sub(last_seq).min(1000);
                 last_seq = s.seq;
                 (s.db.clone(), s.zoom, s.center_hz, s.bin_hz)
             })
@@ -705,6 +927,7 @@ fn main() -> anyhow::Result<()> {
             if szoom == 1 && last_peaks.elapsed() >= Duration::from_secs(10) {
                 last_peaks = Instant::now();
                 log_peaks(&db, dial);
+                info!("LO: {}", ui.lo_report());
             }
             // S-metre: geçiş bandındaki en güçlü bin (SSB/DIGI varsayılanı 2.7 kHz)
             let (a, b) = ui::passband(&mode, fw).unwrap_or((0, 2700));
@@ -718,8 +941,8 @@ fn main() -> anyhow::Result<()> {
             shared::SMETER_DBFS_TENTHS
                 .store((v * 10.0) as i32, std::sync::atomic::Ordering::Relaxed);
 
-            // Band penceresi ya da METERS açıkken spektrum/şelale çizilmez
-            if !band_popup && !meters_open && !station_open {
+            // Tam pencere ya da alt sayfa açıkken spektrum/şelale çizilmez
+            if !(pop.covers() && pop.hides()) && !meters_open {
                 let t0 = Instant::now();
                 ui.frame(&mut fb, &mut db, szoom, dial);
                 draw_us += t0.elapsed().as_micros() as u64;
@@ -736,30 +959,22 @@ fn main() -> anyhow::Result<()> {
             if let Some(m) = meters.as_mut() {
                 let s = stats.lock().unwrap().clone();
                 let cal = shared::CAL_TENTHS.load(std::sync::atomic::Ordering::Relaxed) as f32 / 10.0;
-                let band = dial.and_then(bands::band_of).map(|i| format!("{}m · ", bands::BANDS[i].name));
-                let bw = match ui::passband(&mode, fw).map(|(a, b)| b - a) {
-                    Some(v) if v >= 1000 => format!(" · {:.1} kHz", v as f32 / 1000.0),
-                    Some(v) => format!(" · {v} Hz"),
-                    None => String::new(),
-                };
                 let data = meters::Data {
-                    dial,
-                    info: format!("{}{}{}", band.unwrap_or_default(), mode, bw),
-                    dbm: smeter.filter(|_| s.running && iq_on).map(|v| v + cal),
-                    tx: tx_on,
-                    pwr: tx_pwr,
-                    swr: tx_swr,
+                    dbm: s_dbm(qmx_sm, smeter.filter(|_| s.running && iq_on), cal),
+                    tx: txm.shown(Instant::now()),
+                    pwr: txm.pwr(),
+                    swr: txm.swr(),
                 };
                 m.update(&mut fb, &data);
             }
         }
-        // Band penceresi açıkken ölçek çizilmez (pencerenin alt sırasının üstüne biniyordu)
-        if !settings_open && !meters_open && !band_popup && !station_open && scale_for != Some(dial) {
+        // Ölçek alanını örten pencere açıkken çizilmez
+        if !pop.hides() && !meters_open && scale_for != Some(dial) {
             ui.scale(&mut fb, dial);
             scale_for = Some(dial);
         }
         // CW paneli: metin ya da durum değiştiyse yeniden çiz
-        if panel == ui::Panel::Cw && !band_popup && !meters_open && !station_open {
+        if panel == ui::Panel::Cw && !pop.covers() && !meters_open {
             let now = (cw::TEXT.lock().unwrap().clone(), *cw::STAT.lock().unwrap(), dial);
             if cw_drawn.as_ref() != Some(&now) {
                 ui.draw_cw_panel(&mut fb, &now.0, &now.1, now.2);
@@ -768,7 +983,7 @@ fn main() -> anyhow::Result<()> {
         }
         // FT8 listesi: yeni çözüm geldiyse ya da saat durumu değiştiyse
         ft8::DIAL.store(dial.unwrap_or(0) as u32, std::sync::atomic::Ordering::Relaxed);
-        if ft8_mode > 0 && !band_popup && !meters_open && !station_open {
+        if ft8_mode > 0 && !pop.covers() && !meters_open {
             let st = ft8::STATUS.lock().unwrap().clone();
             let now = (ft8::GEN.load(std::sync::atomic::Ordering::SeqCst), st.time_ok);
             if ft8_drawn != Some(now) {
@@ -784,11 +999,11 @@ fn main() -> anyhow::Result<()> {
                     .filter_map(|m| {
                         let call = m.sender()?;
                         let color = if !mycall.is_empty() && m.text.contains(mycall.as_str()) {
-                            gfx::th::AM
+                            gfx::th().mine
                         } else if m.text.starts_with("CQ ") {
-                            gfx::th::GR
+                            gfx::th().cq
                         } else {
-                            gfx::th::TX
+                            gfx::th().other
                         };
                         Some(ui::Label { rf: m.dial + m.freq as u64, text: call, color })
                     })
@@ -812,7 +1027,7 @@ fn main() -> anyhow::Result<()> {
                 #[cfg(feature = "online")]
                 for s in dx::in_range(lo, hi) {
                     if !labels.iter().any(|l| l.text == s.call) {
-                        labels.push(ui::Label { rf: s.freq_hz, text: s.call, color: gfx::th::VI });
+                        labels.push(ui::Label { rf: s.freq_hz, text: s.call, color: gfx::th().dx });
                     }
                 }
                 #[cfg(not(feature = "online"))]
@@ -824,65 +1039,91 @@ fn main() -> anyhow::Result<()> {
             set_store.save(&ui.settings());
             info!("Görüntü ayarları kaydedildi: {:?}", ui.settings());
             settings_dirty = None;
+            scale_for = None;
         }
 
-        if !meters_open && last_hdr.elapsed() >= Duration::from_millis(200) {
+        // Sürüklerken üst şerit gidilecek frekansı gösterir ve daha sık yenilenir
+        let hdr_ms = if drag_x.is_some() { 60 } else { 200 };
+        if (!meters_open || sub_tab == meters::Tab::Meters) && last_hdr.elapsed() >= Duration::from_millis(hdr_ms) {
+            let t_head0 = Instant::now();
             last_hdr = Instant::now();
             let s = stats.lock().unwrap().clone();
             if cat.is_none() {
                 iq_on = false;
             }
-            let (status, ok) = match (dev, s.running, iq_on) {
-                (None, _, _) if boot.elapsed() > Duration::from_secs(5) => {
-                    ("no QMX - power-cycle it".to_string(), false)
-                }
-                (None, _, _) => ("waiting for QMX".to_string(), false),
-                (Some(_), false, _) => ("no I/Q stream".to_string(), false),
-                (Some(_), true, false) => ("IQ mode OFF".to_string(), false),
-                (Some(_), true, true) => (format!("IQ {:.1} kHz", s.rate / 1000.0), true),
-            };
+            let ok = dev.is_some() && s.running && iq_on;
             let ota = shared::OTA.load(std::sync::atomic::Ordering::Relaxed);
+            let (links, net_text, ip) = net_info();
+            // Adres alınınca birkaç saniye gösterilir; sonra MENU penceresinde
+            if !ip.is_empty() && ip != ip_shown {
+                notice = Some((format!("WiFi: {ip}"), Instant::now() + Duration::from_secs(10)));
+                ip_shown = ip;
+            }
             if notice.as_ref().is_some_and(|(_, t)| t.elapsed() >= Duration::from_secs(5)) {
                 notice = None;
             }
-            let (status, ok) = if (1..=101).contains(&ota) {
-                (format!("OTA {}%", ota.min(100)), true)
+            let up = boot.elapsed().as_secs();
+            let msg = if (1..=101).contains(&ota) {
+                Some((format!("Updating: {}%", ota.min(100)), "do not switch off".to_string()))
             } else if let Some((n, _)) = notice.as_ref() {
-                (n.clone(), false)
-            } else {
-                (status, ok)
-            };
-            let net_line = net_line();
-            let cal = shared::CAL_TENTHS.load(std::sync::atomic::Ordering::Relaxed) as f32 / 10.0;
-            ui.set_cal(cal);
-            let sm = if ok && s.running && iq_on {
-                smeter.map(|v| (v + cal).round() as i32)
+                Some((n.clone(), String::new()))
+            } else if dev.is_none() {
+                Some(if shared::QMX_OFF.load(std::sync::atomic::Ordering::Relaxed) {
+                    ("QMX is switched off".to_string(), "hold its VOL knob to start it".to_string())
+                } else if up % 10 >= 5 && !net_text.is_empty() {
+                    (if links[1] == 1 { wifi_title() } else { "Waiting for the QMX".to_string() }, net_text)
+                } else {
+                    ("Waiting for the QMX".to_string(), "switch the QMX off and on once".to_string())
+                })
+            } else if !s.running {
+                Some(("No I/Q stream".to_string(), "switch the QMX off and on once".to_string()))
+            } else if !iq_on {
+                Some(("QMX I/Q mode is off".to_string(), "switching it on...".to_string()))
+            } else if links[1] == 1 && up < 180 && up % 10 >= 5 {
+                // Kurulum ağı açıkken ilk 3 dakika hatırlatılır
+                Some((wifi_title(), net_text))
             } else {
                 None
             };
+            let cal = shared::CAL_TENTHS.load(std::sync::atomic::Ordering::Relaxed) as f32 / 10.0;
+            ui.set_cal(cal);
             let hdr = ui::Hdr {
-                dial,
+                dial: match (drag_x, dial) {
+                    (Some(x), Some(d)) => Some(snap_freq(step.unwrap_or(snap_step(&mode)), ui.view().x_to_freq(x, d))),
+                    _ => dial,
+                },
+                step: step.unwrap_or(snap_step(&mode)),
                 mode: mode.clone(),
-                bw: fw,
-                status,
-                ok,
-                net: net_line,
-                smeter: sm,
-                zoom: ui.view().zoom,
+                filter: filter_short(&mode, fw),
+                msg,
+                smeter: s_dbm(qmx_sm, smeter.filter(|_| ok), cal).map(|v| v.round() as i32),
+                tx: txm.shown(Instant::now()).then(|| (txm.pwr().map(|p| (p * 10.0).round() as i32), txm.swr().map(|s| (s * 100.0).round() as i32))),
+                links: [if ok { 2 } else { dev.is_some() as u8 }, links[1], links[2]],
                 utc: utc_now(),
             };
             ui.header(&mut fb, &hdr);
+            t_head += t_head0.elapsed().as_micros() as u64;
         }
 
         if perf_t.elapsed() >= Duration::from_secs(10) {
             if frames > 0 {
                 let (spec_ms, wf_ms, lines) = ui.take_timing();
+                let (iq_rate, iq_load) = {
+                    let s = stats.lock().unwrap();
+                    (s.rate, s.load)
+                };
                 let line = format!(
-                    "{:.1} fps, frame {:.1} ms (spectrum {:.1}, wf line {:.1}), max loop gap {} ms, internal RAM free {} B",
+                    "{:.1} fps of {:.1}, I/Q {:.0}/s (core load {}%), frame {:.1} ms (spectrum {:.1}, wf line {:.1}), cat {} touch {} header {} ms/s, max loop gap {} ms, internal RAM free {} B",
                     frames as f32 / perf_t.elapsed().as_secs_f32(),
+                    spectra as f32 / perf_t.elapsed().as_secs_f32(),
+                    iq_rate,
+                    iq_load,
                     draw_us as f32 / frames as f32 / 1000.0,
                     spec_ms / frames as f32,
                     wf_ms / lines.max(1) as f32,
+                    t_cat / 10_000,
+                    t_touch / 10_000,
+                    t_head / 10_000,
                     max_gap_ms,
                     free_internal()
                 );
@@ -891,8 +1132,14 @@ fn main() -> anyhow::Result<()> {
             }
             frames = 0;
             draw_us = 0;
+            (t_cat, t_touch, t_head, spectra) = (0, 0, 0, 0);
             max_gap_ms = 0;
             perf_t = Instant::now();
+        }
+        // Ağdan istenen ekran görüntüsü: kare tamamlanmışken kopyala
+        if lcd::SNAP_REQ.load(std::sync::atomic::Ordering::Relaxed) {
+            lcd::SNAP.store(ui.snapshot(&fb), std::sync::atomic::Ordering::SeqCst);
+            lcd::SNAP_REQ.store(false, std::sync::atomic::Ordering::SeqCst);
         }
         FreeRtos::delay_ms(5);
         // Döngünün en uzun duraklaması (takılma ölçüsü)
@@ -901,9 +1148,15 @@ fn main() -> anyhow::Result<()> {
     }
 }
 
-/// Tuş çubuğunda açık (camgöbeği) gösterilecek tuşlar
-fn keys_active(panel: ui::Panel, ft8_mode: u8) -> Vec<ui::Key> {
+/// Tuş çubuğunda açık (ters renkte) gösterilecek tuşlar
+fn keys_active(panel: ui::Panel, ft8_mode: u8, pop: Pop) -> Vec<ui::Key> {
     let mut v = Vec::new();
+    match pop {
+        Pop::None | Pop::Display => {}
+        Pop::Band => v.push(ui::Key::Band),
+        Pop::Mode => v.push(ui::Key::Mode),
+        _ => v.push(ui::Key::Menu),
+    }
     if panel == ui::Panel::Cw {
         v.push(ui::Key::Cw);
     }
@@ -955,13 +1208,17 @@ fn free_internal() -> usize {
 /// Alt sayfayı (ilk açılışta hazırlayıp) ekrana çizer
 fn open_sub(
     fb: &mut lcd::Framebuffer,
+    ui: &mut ui::Ui,
     tab: meters::Tab,
     meters: &mut Option<meters::Meters>,
     prop: &mut Option<prop::Prop>,
 ) {
     match tab {
         meters::Tab::Prop => prop.get_or_insert_with(prop::Prop::new).enter(fb),
-        _ => meters.get_or_insert_with(meters::take_or_build).enter(fb),
+        _ => {
+            meters.get_or_insert_with(meters::take_or_build).enter(fb);
+            ui.header_blank(fb);
+        }
     }
 }
 
@@ -1027,28 +1284,117 @@ fn mode_name(md: &str) -> &'static str {
     }
 }
 
-/// Üst şeridin sağındaki ağ bilgisi (Lite'ta boş)
-#[cfg(feature = "online")]
-fn net_line() -> String {
-    let st = net::STATUS.lock().unwrap().clone();
-    match st.mode {
-        net::Mode::Station => {
-            let n = dx::SPOTS.lock().unwrap().len();
-            if dx::STATE.lock().unwrap().as_str() == "connected" {
-                format!("DX {n} · {}", st.ip)
-            } else {
-                st.ip.clone()
-            }
-        }
-        net::Mode::SetupAp => format!("Setup: {} -> {}", st.ssid, st.ip),
-        net::Mode::Connecting => format!("WiFi {}...", st.ssid),
-        net::Mode::Off => String::new(),
+/// Mod adının QMX CAT kodu (MD); bilinmiyorsa 0
+fn mode_code(m: &str) -> u8 {
+    match m {
+        "LSB" => 1,
+        "USB" => 2,
+        "CW" => 3,
+        "FM" => 4,
+        "AM" => 5,
+        "DIGI" => 6,
+        "CW-R" => 7,
+        "DIGI-R" => 9,
+        _ => 0,
     }
 }
 
+/// Dokunarak ayarın moda göre adımı: CW 10 Hz, AM/FM 1 kHz, diğerleri 100 Hz
+fn snap_step(mode: &str) -> u64 {
+    match mode {
+        "CW" | "CW-R" => 10,
+        "AM" | "FM" => 1000,
+        _ => 100,
+    }
+}
+
+fn snap_freq(s: u64, f: u64) -> u64 {
+    (f + s / 2) / s * s
+}
+
+/// CAT sayısı: noktalıysa olduğu gibi, değilse `div`e bölünür ("45" → 4.5 W)
+fn scaled(v: &str, div: f32) -> Option<f32> {
+    let v = v.trim();
+    let n = v.parse::<f32>().ok()?;
+    Some(if v.contains('.') { n } else { n / div })
+}
+
+/// Gösterilecek sinyal gücü (dBm): QMX'in kendi S-metresi; 2 sn'dir yanıt
+/// yoksa (eski QMX yazılımı) I/Q'dan ölçülen + kalibrasyon
+fn s_dbm(qmx: Option<(f32, Instant)>, iq_dbfs: Option<f32>, cal: f32) -> Option<f32> {
+    match qmx {
+        Some((v, t)) if t.elapsed() < Duration::from_secs(2) => Some(v),
+        _ => iq_dbfs.map(|v| v + cal),
+    }
+}
+
+/// Alıcı filtresinin genişliği: "3.2 kHz", "300 Hz"
+fn filter_text(mode: &str, fw: Option<u32>) -> String {
+    match ui::passband(mode, fw).map(|(a, b)| b - a) {
+        Some(v) if v >= 1000 => format!("{:.1} kHz", v as f32 / 1000.0),
+        Some(v) => format!("{v} Hz"),
+        None => "—".into(),
+    }
+}
+
+/// Üstteki LCD için kısa filtre genişliği: "3.2k", "300"
+fn filter_short(mode: &str, fw: Option<u32>) -> String {
+    match ui::passband(mode, fw).map(|(a, b)| b - a) {
+        Some(v) if v >= 10_000 => format!("{}k", v / 1000),
+        Some(v) if v >= 1000 => format!("{:.1}k", v as f32 / 1000.0),
+        Some(v) => format!("{v}"),
+        None => String::new(),
+    }
+}
+
+/// ABOUT penceresinin altındaki ağ ve sürüm satırları
+fn about_info() -> Vec<String> {
+    let (_, net, ip) = net_info();
+    let perf = shared::PERF.lock().unwrap().split(',').next().unwrap_or("").to_string();
+    let mut v = vec![format!("QMXPan {} {} by TA4SO   {perf}", env!("CARGO_PKG_VERSION"), shared::EDITION)];
+    if !net.is_empty() {
+        v.push(net);
+    }
+    if !ip.is_empty() {
+        v.push(format!("Settings page: http://{ip}"));
+    }
+    v
+}
+
+/// Bağlantı ışıkları (I/Q boş bırakılır), ağ durumu yazısı ve kartın adresi
+#[cfg(feature = "online")]
+fn net_info() -> ([u8; 3], String, String) {
+    let st = net::STATUS.lock().unwrap().clone();
+    match st.mode {
+        net::Mode::Station => {
+            let dx_on = dx::STATE.lock().unwrap().as_str() == "connected";
+            let n = dx::SPOTS.lock().unwrap().len();
+            let dx = if dx_on { format!("   DX: {n} spots") } else { String::new() };
+            ([0, 2, if dx_on { 2 } else { 0 }], format!("WiFi: {}{dx}", st.ssid), st.ip)
+        }
+        net::Mode::SetupAp => {
+            ([0, 1, 0], format!("join {}, open {}", st.ssid, st.ip), String::new())
+        }
+        net::Mode::Connecting => ([0, 1, 0], format!("connecting to {}...", st.ssid), String::new()),
+        net::Mode::Off => ([0, 0, 0], String::new(), String::new()),
+    }
+}
+
+/// "WiFi" ya da kayıtlı ağa neden bağlanılamadığı: "WiFi: check the password"
+#[cfg(feature = "online")]
+fn wifi_title() -> String {
+    let st = net::STATUS.lock().unwrap();
+    if st.fail.is_empty() { "WiFi".into() } else { format!("WiFi: {}", st.fail) }
+}
+
 #[cfg(not(feature = "online"))]
-fn net_line() -> String {
-    String::new()
+fn wifi_title() -> String {
+    "WiFi".into()
+}
+
+#[cfg(not(feature = "online"))]
+fn net_info() -> ([u8; 3], String, String) {
+    ([0; 3], String::new(), String::new())
 }
 
 /// İstasyon penceresi açılırken düzenleme değerlerini hazırlar

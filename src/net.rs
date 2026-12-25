@@ -20,7 +20,7 @@ use esp_idf_svc::io::Write;
 use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs, NvsDefault};
 use esp_idf_svc::ota::EspOta;
 use esp_idf_svc::wifi::{
-    AccessPointConfiguration, AuthMethod, BlockingWifi, ClientConfiguration, Configuration, EspWifi,
+    AccessPointConfiguration, AuthMethod, BlockingWifi, ClientConfiguration, Configuration, EspWifi, WifiEvent,
 };
 use log::{error, info, warn};
 
@@ -41,12 +41,15 @@ pub struct Status {
     pub mode: Mode,
     pub ssid: String,
     pub ip: String,
+    /// Kayıtlı ağa neden bağlanılamadı (kurulum ağı açıkken gösterilir)
+    pub fail: String,
 }
 
 pub static STATUS: Mutex<Status> = Mutex::new(Status {
     mode: Mode::Off,
     ssid: String::new(),
     ip: String::new(),
+    fail: String::new(),
 });
 
 use crate::shared::{CAL_TENTHS, GOTO, OTA, PERF, RESTART, SMETER_DBFS_TENTHS};
@@ -56,7 +59,25 @@ fn set_status(mode: Mode, ssid: &str, ip: &str) {
         mode,
         ssid: ssid.into(),
         ip: ip.into(),
+        fail: if creds_failed() { reason_text(REASON.load(Ordering::Relaxed)).into() } else { String::new() },
     };
+}
+
+/// Erişim noktasının son ret nedeni (WiFi olayından)
+static REASON: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+static FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn creds_failed() -> bool {
+    FAILED.load(Ordering::Relaxed)
+}
+
+fn reason_text(reason: u16) -> &'static str {
+    match reason {
+        2 | 15 | 202 | 204 => "check the password",
+        201 | 212 => "network not found",
+        210 | 211 => "security not supported",
+        _ => "could not connect",
+    }
 }
 
 /// Ağ işini kendi görevinde başlatır; panadapter beklemez.
@@ -87,6 +108,20 @@ fn run(modem: Modem<'static>, sysloop: EspSystemEventLoop, part: EspDefaultNvsPa
     let creds = load_creds(&nvs);
     let nvs = std::sync::Arc::new(Mutex::new(nvs));
 
+    // Ret nedenini sakla; abonelik program boyunca yaşar. Başarısız sayıldıktan
+    // sonraki kopma olayları (wifi.stop) nedeni değiştirmesin.
+    match sysloop.subscribe::<WifiEvent, _>(|e| {
+        if let WifiEvent::StaDisconnected(d) = e {
+            if !creds_failed() {
+                REASON.store(d.reason(), Ordering::Relaxed);
+            }
+            warn!("WiFi bağlantısı yok, neden kodu {}", d.reason());
+        }
+    }) {
+        Ok(s) => core::mem::forget(s),
+        Err(e) => warn!("WiFi olayları izlenemiyor: {e}"),
+    }
+
     let mut wifi = BlockingWifi::wrap(EspWifi::new(modem, sysloop.clone(), Some(part))?, sysloop)?;
     let mut connected = false;
 
@@ -95,7 +130,8 @@ fn run(modem: Modem<'static>, sysloop: EspSystemEventLoop, part: EspDefaultNvsPa
         wifi.set_configuration(&Configuration::Client(ClientConfiguration {
             ssid: ssid.as_str().try_into().unwrap_or_default(),
             password: pass.as_str().try_into().unwrap_or_default(),
-            auth_method: if pass.is_empty() { AuthMethod::None } else { AuthMethod::WPA2Personal },
+            // En düşük kabul edilen tür: eski modemler yalnız WPA sunabiliyor
+            auth_method: if pass.is_empty() { AuthMethod::None } else { AuthMethod::WPA },
             ..Default::default()
         }))?;
         wifi.start()?;
@@ -111,6 +147,7 @@ fn run(modem: Modem<'static>, sysloop: EspSystemEventLoop, part: EspDefaultNvsPa
             std::thread::sleep(Duration::from_secs(2));
         }
         if !connected {
+            FAILED.store(true, Ordering::Relaxed);
             warn!("Kayıtlı ağa bağlanılamadı, kurulum ağı açılıyor");
             wifi.stop()?;
         }
@@ -169,6 +206,13 @@ fn run(modem: Modem<'static>, sysloop: EspSystemEventLoop, part: EspDefaultNvsPa
             continue;
         }
         tick += 1;
+        // Tanı: ilk dakika 10 sn'de bir, sonra dakikada bir sinyal gücü
+        if tick < 13 && tick % 2 == 0 || tick % 12 == 0 {
+            let mut ap: esp_idf_svc::sys::wifi_ap_record_t = Default::default();
+            if unsafe { esp_idf_svc::sys::esp_wifi_sta_get_ap_info(&mut ap) } == 0 {
+                info!("WiFi: {} dBm, kanal {}", ap.rssi, ap.primary);
+            }
+        }
         if tick % 12 == 0 && wifi.is_connected().unwrap_or(false) {
             let ok = wifi
                 .wifi()
@@ -235,7 +279,8 @@ fn index_page(dx: &crate::dx::Cfg) -> String {
 <input name=ssid placeholder='Network name (SSID)' required>\
 <input name=pass type=password placeholder='Password'>\
 <button>Save and connect</button></form>\
-<h2>S-meter calibration</h2><p>Now reading: {now}<br>Offset: {cal:+.1} dB</p>\
+<h2>Spectrum level calibration</h2><p>The S-meter comes from the QMX itself. This sets the dBm scale of the spectrum.</p>\
+<p>Now reading: {now}<br>Offset: {cal:+.1} dB</p>\
 <p>Feed a signal of known level into the QMX, tune it into the passband, \
 then enter its level:</p><form method=post action=/cal>\
 <input name=dbm type=number step=0.1 placeholder='Signal level in dBm, e.g. -73'>\
@@ -257,7 +302,7 @@ then enter its level:</p><form method=post action=/cal>\
 if(!f){{s.textContent='Choose a file first';return}}\
 for(let i=1;i<=3;i++){{s.textContent='Uploading ('+i+'/3)...';\
 try{{const r=await fetch('/api/ota',{{method:'POST',body:f}});const t=await r.text();\
-if(r.ok){{s.textContent='Done. QMXPan restarts; power-cycle the QMX if it does not reconnect.';return}}s.textContent=t}}\
+if(r.ok){{s.textContent='Done. QMXPan restarts and switches the QMX off: hold the VOL knob to switch it on again.';return}}s.textContent=t}}\
 catch(e){{s.textContent='Connection lost, retrying...'}}\
 await new Promise(r=>setTimeout(r,3000))}}}}</script>\
 <p style='color:#888'>Developers: <code>tools\\ota.ps1 -Kart {ip}</code></p></body></html>",
@@ -487,6 +532,22 @@ fn http_server(nvs: std::sync::Arc<Mutex<EspNvs<NvsDefault>>>) -> Result<EspHttp
         Ok(())
     })?;
 
+    // Uzaktan dokunma: ?x=0..799&y=0..479
+    server.fn_handler("/api/tap", Method::Post, |req| -> Result<()> {
+        let uri = req.uri().to_string();
+        let q = |k: &str| form_value(uri.split_once('?')?.1, k)?.parse::<u32>().ok();
+        match (q("x"), q("y")) {
+            (Some(x), Some(y)) if x < 800 && y < 480 => {
+                crate::shared::TAP.store((x << 16) | y, Ordering::SeqCst);
+                req.into_ok_response()?.write_all(b"ok\n")?;
+            }
+            _ => {
+                req.into_status_response(400)?.write_all(b"use ?x=0..799&y=0..479\n")?;
+            }
+        }
+        Ok(())
+    })?;
+
     // Ekran görüntüsü: 800x480 RGB565 BMP (yukarıdan aşağı satırlar)
     server.fn_handler("/api/screen.bmp", Method::Get, |req| -> Result<()> {
         use crate::lcd::{FB_PTR, H, W};
@@ -495,6 +556,15 @@ fn http_server(nvs: std::sync::Arc<Mutex<EspNvs<NvsDefault>>>) -> Result<EspHttp
             req.into_status_response(503)?.write_all(b"no display\n")?;
             return Ok(());
         }
+        crate::lcd::SNAP_REQ.store(true, Ordering::SeqCst);
+        let t = std::time::Instant::now();
+        while crate::lcd::SNAP_REQ.load(Ordering::SeqCst) && t.elapsed() < Duration::from_millis(800) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        crate::lcd::SNAP_REQ.store(false, Ordering::SeqCst);
+        // Ana döngü yanıt vermediyse doğrudan ekrandan okunur
+        let snap = crate::lcd::SNAP.swap(core::ptr::null_mut(), Ordering::SeqCst);
+        let p = if snap.is_null() { p } else { snap };
         let data = (W * H * 2) as u32;
         let mut hdr = Vec::with_capacity(66);
         hdr.extend_from_slice(b"BM");
@@ -610,7 +680,10 @@ fn http_server(nvs: std::sync::Arc<Mutex<EspNvs<NvsDefault>>>) -> Result<EspHttp
 
 fn receive_ota(req: &mut Req, len: usize) -> Result<()> {
     let mut ota = EspOta::new()?;
-    let mut update = ota.initiate_update()?;
+    // Bölümün tamamını (3 MB) baştan silmek bağlantıyı zaman aşımına uğratıyordu;
+    // sıralı yazma kipinde her sektör yazılırken silinir.
+    let mut update =
+        ota.initiate_update_with_known_size(esp_idf_svc::sys::OTA_WITH_SEQUENTIAL_WRITES as usize)?;
     let mut buf = vec![0u8; 8192];
     let mut done = 0usize;
     while done < len {

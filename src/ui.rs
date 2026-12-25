@@ -1,56 +1,74 @@
-//! Panadapter ekranı (A · panelli düzen, QRP DDS renk dili).
+//! Panadapter ekranı (özel sürüm: QMX'in nokta matris LCD'sinin grafik hâli).
 //!
 //! ```text
-//!   0 ┌ üst şerit: QMXPan · durum · WiFi ───────────────────────────────┐
-//!  32 │ büyük frekans          │ band kartı │ S-metre kartı              │
-//! 114 │ mod çipleri · BW · SPAN                                          │
-//! 148 │ spektrum paneli (dB ızgara, geçiş bandı, LO bölgesi, ayar etiketi)│
-//! 290 │ frekans ölçeği                                                    │
-//! 310 │ şelale                                                            │
-//! 442 │ tuş çubuğu: BAND · ZOOM · DISPLAY · MEM · WIFI · MENU            │
-//!     └───────────────────────────────────────────────────────────────────┘
+//!   0 ┌ LCD 1. satır: A · frekans · mod · filtre · S                          ┐
+//!  50 │ LCD 2. satır: S-metre (gönderirken güç/SWR, sorunda yazı) · UTC       │
+//! 100 │ spektrum: dolgulu iz, tepe çizgisi, istasyon etiketleri               │
+//! 236 │ bant planı şeridi ve frekans ölçeği                                   │
+//! 262 │ şelale (162 satır); menüler bunun yerine açılır                       │
+//! 424 │ tuş çubuğu: BAND · MODE · FT8 · CW · ZOOM · MENU, değerleriyle        │
+//!     └───────────────────────────────────────────────────────────────────────┘
 //! ```
 //! Yatay eksen 48 kHz: 800 piksel × 60 Hz. Ekranın ortası (x=400) QMX'in LO
 //! frekansıdır; QMX'te LO, ayar frekansının 12 kHz altında durur, bu yüzden
 //! ayar işareti x=600'dedir.
 
 use crate::dsp::N;
-use crate::fonts::*;
-use crate::gfx::{self, blend, rrect, text, text_c, text_r, th};
+use crate::gfx::{self, blend, dot, dot_c, dot_r, dot_w, fill, head, th, tint};
 use crate::lcd::{Framebuffer, W};
 use crate::settings::Settings;
 
 // --------------------------------------------------------------- yerleşim
 
-pub const TOP_H: i32 = 30;
-/// Üst şeritteki UTC saatinin yeri
-const UTC_X: i32 = 236;
-const FREQ_Y: i32 = 100;
-const CARD_Y: i32 = 36;
-const CARD_H: i32 = 72;
-const BAND_X: i32 = 330;
-const BAND_W: i32 = 96;
-const SM_X: i32 = 434;
-const SM_W: i32 = 358;
-const CHIP_Y: i32 = 116;
-const CHIP_H: i32 = 26;
-const MODE_X: i32 = 12;
-const MODE_W: i32 = 56;
-const MODE_STEP: i32 = 62;
+/// Üstteki LCD: 26 × 2 karakter, 5 piksel nokta adımı
+pub const TOP_H: usize = 100;
+const LP: i32 = 5;
+const LX: i32 = 12;
+const LCOLS: i32 = 26;
+const ROW1: i32 = 8;
+const ROW2: i32 = 53;
+/// Karakter sütununun sol kenarı
+const fn col(c: i32) -> i32 {
+    LX + c * 6 * LP
+}
+/// Sütunlar: frekans, mod, filtre, S birimi, bağlantı ışıkları, saat
+const C_FREQ: i32 = 2;
+const C_MODE: i32 = 13;
+const C_FILT: i32 = 18;
+const C_S: i32 = 22;
+const C_LINK: i32 = 16;
+const C_CLK: i32 = 18;
+/// S-metre çubuğu: 16 hücre × 5 bölme
+const SEG_N: i32 = 80;
 
-pub const SPEC_Y: usize = 148;
-pub const SPEC_H: usize = 142;
+pub const SPEC_Y: usize = TOP_H;
+pub const SPEC_H: usize = 136;
+const PLAN_H: usize = 5;
 pub const SCALE_Y: usize = SPEC_Y + SPEC_H;
-pub const SCALE_H: usize = 20;
+pub const SCALE_H: usize = 26;
 pub const WF_Y: usize = SCALE_Y + SCALE_H;
-pub const WF_H: usize = 128;
-const KEY_Y: i32 = 444;
-const KEY_H: i32 = 30;
+pub const WF_H: usize = 162;
+/// Tuş çubuğunun başladığı satır
+pub const KEY_Y: i32 = (WF_Y + WF_H) as i32;
+const KEY_H: i32 = 480 - KEY_Y;
+
+/// Spektrum 32 piksellik dikey dilimler hâlinde çizilir
+const TILE: usize = 32;
+const TILES: usize = W / TILE;
 
 /// QMX'te LO, ayar frekansının bu kadar altında (CW dışındaki modlarda).
 /// CW'de buna QMX'in "CW offset" değeri eklenir (varsayılan 700 Hz):
 /// IF = 12000 + CW offset. Bkz. dsp::IF_HZ.
 pub const LO_OFFSET: i64 = 12_000;
+/// ×1'de LO'nun iki yanında örtülen bin (46.9 Hz/bin): yalnız DC'nin kendisi
+const LO_GAP: usize = 1;
+/// LO'nun gürültü eteğinin düzleştirildiği uzaklık (bin, ±1,1 kHz). Etek 17 m ve
+/// yukarısında, bant gürültüsü düşük olduğu için belirgindir (`Ui::track_lo`)
+const LO_SKIRT: usize = 24;
+/// Eteğin karşılaştırıldığı gürültü: LO_SKIRT'in dışından buraya kadar
+const LO_REF: usize = 40;
+/// Bant değişince eteğin hızlı öğrenildiği kare sayısı (~3 sn)
+const LO_FAST: u32 = 72;
 /// Ekranın yarı genişliği (piksel)
 pub const W_HALF: i64 = W as i64 / 2;
 
@@ -84,9 +102,9 @@ impl View {
             (W as i64 / 2 - self.hz_to_px(self.ofs)) as i32
         }
     }
-    /// LO sızıntısının bastırıldığı "veri yok" bölgesi (±700 Hz ≈ ±12 piksel)
+    /// LO sızıntısının örtüldüğü "veri yok" bölgesi: ortanın iki yanında LO_GAP bin
     pub fn lo_region(&self) -> Option<(usize, usize)> {
-        (self.zoom == 1).then_some((W / 2 - 12, W / 2 + 12))
+        (self.zoom == 1).then_some(((N / 2 - LO_GAP) * W / N, (N / 2 + LO_GAP) * W / N))
     }
     /// Ekranın ortasındaki (x=400) frekans
     pub fn center(&self, dial: u64) -> i64 {
@@ -96,10 +114,6 @@ impl View {
             dial as i64 + self.ofs
         }
     }
-    /// Büyütmede seyrelticinin 0 Hz'e indireceği frekans (LO'ya göre)
-    pub fn zoom_center(&self) -> i64 {
-        self.if_hz + self.ofs
-    }
     pub fn x_to_freq(&self, x: i32, dial: u64) -> u64 {
         (self.center(dial) + self.px_to_hz(x as i64 - W as i64 / 2)).max(0) as u64
     }
@@ -108,29 +122,26 @@ impl View {
     }
 }
 
-/// Üst şeritteki mod çipleri (QMX CAT kodları: MD1 LSB, MD2 USB, MD3 CW, MD6 DIGI,
+/// QMX mod düğmeleri (CAT kodları: MD1 LSB, MD2 USB, MD3 CW, MD6 DIGI,
 /// MD5 AM — QMX yazılımı 1_04_001'den beri, deneysel ve yalnız alma)
 pub const MODES: [&str; 5] = ["LSB", "USB", "CW", "DIGI", "AM"];
-/// Mod çiplerinden sonraki BW / SPAN / MODE kutularının başladığı x
-const INFO_X: i32 = MODE_X + MODES.len() as i32 * MODE_STEP + 8;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Key {
     Band,
-    Cw,
+    Mode,
     Ft8,
-    Display,
+    Cw,
     Zoom,
     Menu,
 }
-/// (tuş, yazı, etkin mi)
-const KEYS: [(Key, &str, bool); 6] = [
-    (Key::Band, "BAND", true),
-    (Key::Cw, "CW", true),
-    (Key::Ft8, "FT8", true),
-    (Key::Display, "DISPLAY", true),
-    (Key::Zoom, "ZOOM", true),
-    (Key::Menu, "MENU", true),
+const KEYS: [(Key, &str); 6] = [
+    (Key::Band, "BAND"),
+    (Key::Mode, "MODE"),
+    (Key::Ft8, "FT8"),
+    (Key::Cw, "CW"),
+    (Key::Zoom, "ZOOM"),
+    (Key::Menu, "MENU"),
 ];
 
 /// Şelalenin altındaki CW metin paneli yüksekliği
@@ -142,6 +153,7 @@ pub struct Label {
     /// Sinyalin RF frekansı (Hz)
     pub rf: u64,
     pub text: String,
+    /// Tür: th().mine / cq / other / dx
     pub color: u16,
 }
 
@@ -152,35 +164,75 @@ pub enum Panel {
     Ft8,
 }
 
-fn key_x(i: usize) -> i32 {
-    8 + (i as i32 * 263) / 2
+/// i. tuşun sol kenarı (6 tuş 800 pikseli böler)
+pub fn key_x(i: usize) -> i32 {
+    (i as i32 * W as i32) / 6
 }
 
-/// Tuş çubuğunda dokunulan (etkin) tuş
+/// Tuş çubuğunda dokunulan tuşun sırası
+pub fn key_index(x: i32, y: i32) -> Option<usize> {
+    (y >= KEY_Y && (0..W as i32).contains(&x)).then(|| (x * 6 / W as i32) as usize)
+}
+
+/// Tuş çubuğunu çizer: (yazı, altındaki değer, açık mı); boş yazılı yer boş kalır.
+/// Alt sayfalar (METERS, PROPAGATION) ve DISPLAY penceresi de bunu kullanır.
+pub fn draw_bar(fb: &mut Framebuffer, keys: &[(&str, &str, bool); 6]) {
+    let t = th();
+    fill(fb, 0, KEY_Y, W as i32, KEY_H, t.bg);
+    fill(fb, 0, KEY_Y, W as i32, 1, t.ln);
+    for (i, (label, val, on)) in keys.iter().enumerate() {
+        let (x, w) = (key_x(i), W as i32 / 6);
+        if i > 0 {
+            fill(fb, x, KEY_Y + 10, 1, KEY_H - 19, t.ln);
+        }
+        if label.is_empty() {
+            continue;
+        }
+        if *on {
+            fill(fb, x + 4, KEY_Y + 4, w - 6, KEY_H - 8, t.sel);
+        }
+        let (c, vc) = if *on { (t.on_sel, t.on_sel) } else { (t.ink, tint(t.mu, |a| a.value)) };
+        let cx = x + w / 2 + 1;
+        if val.is_empty() {
+            dot_c(fb, cx, KEY_Y + 18, label, 3, c);
+        } else {
+            dot_c(fb, cx, KEY_Y + 8, label, 3, c);
+            dot_c(fb, cx, KEY_Y + 34, val, 2, vc);
+        }
+    }
+}
+
+/// Tuş çubuğunda dokunulan tuş
 pub fn key_at(x: i32, y: i32) -> Option<Key> {
-    if y < KEY_Y - 4 {
-        return None;
-    }
-    (0..KEYS.len()).find_map(|i| {
-        let x0 = key_x(i);
-        (x >= x0 && x < x0 + 125 && KEYS[i].2).then_some(KEYS[i].0)
-    })
+    key_index(x, y).map(|i| KEYS[i].0)
 }
 
-/// Üst bölümde dokunulan nokta bir mod çipiyse onu döndürür.
-pub fn mode_chip_at(x: i32, y: i32) -> Option<&'static str> {
-    if !(CHIP_Y - 4..=CHIP_Y + CHIP_H + 4).contains(&y) {
-        return None;
-    }
-    MODES.iter().enumerate().find_map(|(i, m)| {
-        let x0 = MODE_X + i as i32 * MODE_STEP;
-        (x >= x0 && x < x0 + MODE_W).then_some(*m)
-    })
+/// Üstteki LCD'de dokunulan yer
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum TopHit {
+    Freq,
+    /// Frekansın son üç basamağı: ayar adımını (imleci) değiştirir
+    Step,
+    Mode,
+    Meter,
+    Clock,
 }
 
-/// Frekans yazısına ya da band kartına dokunuldu mu (band penceresini açar)
-pub fn freq_area_at(x: i32, y: i32) -> bool {
-    (TOP_H..CHIP_Y - 4).contains(&y) && x < SM_X
+pub fn top_at(x: i32, y: i32) -> Option<TopHit> {
+    if y >= TOP_H as i32 {
+        return None;
+    }
+    Some(if y >= ROW2 - 4 {
+        if x < col(C_CLK) - 8 { TopHit::Meter } else { TopHit::Clock }
+    } else if x < col(C_FREQ + 7) - 3 {
+        TopHit::Freq
+    } else if x < col(C_MODE) - 15 {
+        TopHit::Step
+    } else if x < col(C_S) - 3 {
+        TopHit::Mode
+    } else {
+        TopHit::Meter
+    })
 }
 
 /// Seçili modun alıcı penceresi, ayar frekansına göre Hz cinsinden (alt, üst).
@@ -215,11 +267,26 @@ pub fn fmt_freq(hz: u64) -> String {
     format!("{mhz}.{khz:03}.{h:03}")
 }
 
+/// S-metrenin rengi (yalnız renkli ekranda): S9'a kadar yeşil, +20'ye kadar kehribar, üstü kırmızı
+fn s_color(dbm: i32, mono: u16) -> u16 {
+    if dbm <= -73 {
+        tint(mono, |a| a.ok)
+    } else if dbm <= -53 {
+        tint(mono, |a| a.warn)
+    } else {
+        tint(mono, |a| a.bad)
+    }
+}
+
+/// QMX'in ekranındaki gibi virgüllü: "14,074,000"
+pub fn fmt_lcd(hz: u64) -> String {
+    format!("{},{:03},{:03}", hz / 1_000_000, (hz / 1000) % 1000, hz % 1000)
+}
 
 // ---------------------------------------------------------------- paletler
 
 type Stops = &'static [(f32, (f32, f32, f32))];
-pub const PALETTES: [(&str, Stops); 3] = [
+pub const PALETTES: [(&str, Stops); 6] = [
     // siyah → lacivert → mavi → camgöbeği → sarı → kırmızı → beyaz
     (
         "Classic",
@@ -243,10 +310,38 @@ pub const PALETTES: [(&str, Stops); 3] = [
             (1.00, (1.0, 1.0, 0.7)),
         ],
     ),
+    // Gece mavisi → camgöbeği → açık yeşil → beyaz
+    (
+        "Ocean",
+        &[
+            (0.00, (0.02, 0.043, 0.094)),
+            (0.20, (0.043, 0.141, 0.278)),
+            (0.40, (0.059, 0.373, 0.549)),
+            (0.60, (0.133, 0.765, 0.839)),
+            (0.80, (0.851, 0.969, 0.690)),
+            (1.00, (1.0, 1.0, 1.0)),
+        ],
+    ),
+    (
+        "Inferno",
+        &[
+            (0.00, (0.027, 0.024, 0.059)),
+            (0.20, (0.137, 0.078, 0.322)),
+            (0.40, (0.416, 0.122, 0.494)),
+            (0.60, (0.769, 0.235, 0.424)),
+            (0.80, (0.976, 0.545, 0.290)),
+            (1.00, (1.0, 0.933, 0.690)),
+        ],
+    ),
+    // Ekranın kendi rengi; duraklar renk düzeninden gelir (Theme::ramp)
+    ("Theme", &[]),
 ];
 
 fn palette(idx: usize) -> [u16; 256] {
     let stops = PALETTES[idx.min(PALETTES.len() - 1)].1;
+    if stops.is_empty() {
+        return core::array::from_fn(|i| gfx::ramp(i as f32 / 255.0));
+    }
     let mut p = [0u16; 256];
     for (i, out) in p.iter_mut().enumerate() {
         let t = i as f32 / 255.0;
@@ -265,20 +360,25 @@ fn palette(idx: usize) -> [u16; 256] {
     p
 }
 
-// ------------------------------------------------------------- üst bölüm
+// ------------------------------------------------------------- üstteki LCD
 
-/// Üst bölümde gösterilen her şey; yalnızca değişen parça yeniden çizilir.
+/// Üstteki LCD'de gösterilen her şey; yalnızca değişen parça yeniden çizilir.
 #[derive(Clone, PartialEq, Default)]
 pub struct Hdr {
     pub dial: Option<u64>,
+    /// Dokunarak ayarın adımı (Hz): imleç bu basamağın altında durur
+    pub step: u64,
     pub mode: String,
-    pub bw: Option<u32>,
-    pub status: String,
-    pub ok: bool,
-    pub net: String,
+    /// Alıcı filtresi, en çok 4 karakter ("3.2k", "300")
+    pub filter: String,
+    /// Dolu ise S-metre yerine iki satır yazı: (uyarı ya da durum, ayrıntı)
+    pub msg: Option<(String, String)>,
     /// dBm, tam sayıya yuvarlanmış (1 dB değişimde yeniden çizilir)
     pub smeter: Option<i32>,
-    pub zoom: u32,
+    /// Gönderim: (güç onda bir W, SWR yüzde bir)
+    pub tx: Option<(Option<i32>, Option<i32>)>,
+    /// Bağlantılar: I/Q, WiFi, DX cluster (0 yok, 1 hazırlanıyor, 2 var)
+    pub links: [u8; 3],
     /// UTC saati "21:31:17" (saat ayarlı değilse boş)
     pub utc: String,
 }
@@ -286,49 +386,73 @@ pub struct Hdr {
 pub struct Ui {
     /// Her piksel sütunu için yumuşatılmış dB
     smooth: Vec<f32>,
+    /// Tepe tutma (dB)
+    peak: Vec<f32>,
     /// Gürültü tabanı (yavaşça izlenir)
     floor: f32,
+    floor_tick: u32,
     /// Spektrumun alt sınırı: 5 dB'ye yuvarlanmış, ızgara etiketleri buna göre
     bottom: f32,
     palette: [u16; 256],
     set: Settings,
     spectrum_hidden: bool,
+    /// Bir pencere ya da alt sayfa şelaleyi örtüyor: oraya çizim yapılmaz
+    covered: bool,
     /// Şelalenin çizildiği ayar frekansı (yatay kaydırma için)
     wf_dial: Option<i64>,
     /// Yatay eksen (büyütme)
     view: View,
+    /// LO'dan j bin uzaktaki ortalama seviye, en yüksek fazlalık ve daralma sayacı
+    lo_avg: [f32; LO_REF + 1],
+    lo_fast: u32,
+    lo_dial: u64,
     /// Spektrumun üstündeki istasyon etiketleri
     labels: Vec<Label>,
     /// Çizilen etiketlerin ekran dikdörtgenleri ve RF frekansları
     label_hits: Vec<(i32, i32, i32, i32, u64)>,
     ft8_key: &'static str,
+    /// Tuş çubuğunda açık gösterilen tuşlar
+    active: Vec<Key>,
+    /// Çubuk şu an başkasının (alt sayfa ya da DISPLAY penceresi)
+    bar_taken: bool,
+    /// Üstteki LCD baştan çizilsin
+    hdr_all: bool,
     wf_acc: Vec<f32>,
     wf_count: u32,
     // Kare başına geçici tamponlar (ana görev yığını küçük; burada tutulur)
     col: Vec<f32>,
     sorted: Vec<f32>,
-    ty: Vec<usize>,
-    seg: Vec<(usize, usize)>,
-    pty: Vec<usize>,
-    pseg: Vec<(usize, usize)>,
-    full_redraw: bool,
-    force: Vec<bool>,
+    /// İzin yüksekliği, 1/16 piksel
+    ty: Vec<i32>,
+    /// İzin ve tepe çizgisinin sütundaki parçaları; önceki kareninkiler `old`da
+    seg: Vec<Seg>,
+    old: Vec<Seg>,
+    /// Sütun sınıfı: zemin renginin hangi tablodan alınacağı
+    class: Vec<u8>,
+    /// Sınıf başına, satır satır zemin ve dolgu rengi
+    bg: [Vec<u16>; CLASSES],
+    fill: [Vec<u16>; CLASSES],
+    /// Baştan sona çizilecek dilimler (bit = dilim)
+    force: u32,
     cursor: Option<usize>,
     /// Geçiş bandı piksel aralığı
     pb: Option<(usize, usize)>,
-    // Spektrum katmanları (SPEC_H satır): zemin, zemin+dolgu karışımı, üst katman
-    bg: Framebuffer,
-    bgfill: Framebuffer,
+    /// Üst katman (dBm ve istasyon etiketleri) ve satır başına dolu dilimler
     over: Framebuffer,
-    /// Katmanların hangi durum için hazırlandığı
+    over_tiles: Vec<u32>,
+    /// Tabloların hangi durum için hazırlandığı
     layers_for: Option<(i32, Option<(usize, usize)>, i32)>,
     over_for: Option<u64>,
     last: Hdr,
     /// Şelalenin o anki yüksekliği (metin paneli açıksa kısalır)
     wf_h: usize,
-    // CW ve FT8 panelleri için ekran dışı katmanlar
+    // Ekran dışı katmanlar: hazırlanıp tek seferde kopyalanır (titreme olmasın)
+    top: Framebuffer,
+    /// Boş LCD: zemin ve sönük karakter hücreleri
+    blank: Framebuffer,
     cw_layer: Framebuffer,
     ft8_layer: Framebuffer,
+    pop: Framebuffer,
     /// CAL ofseti (dB): ızgara etiketleri dBm gösterir
     pub cal: f32,
     t_spec_us: u64,
@@ -336,229 +460,298 @@ pub struct Ui {
     wf_lines: u32,
 }
 
+/// Bir sütunda izin [a, b) ve tepe çizgisinin [pa, pb] kapladığı yer.
+/// a, b 1/16 piksel; pa, pb piksel.
+#[derive(Clone, Copy, PartialEq)]
+struct Seg {
+    a: i16,
+    b: i16,
+    pa: i16,
+    pb: i16,
+}
+const NO_SEG: Seg = Seg {
+    a: (SPEC_H * 16) as i16,
+    b: (SPEC_H * 16) as i16,
+    pa: i16::MAX,
+    pb: i16::MIN,
+};
+
+const CLASSES: usize = 4;
+const C_PLAIN: u8 = 0;
+const C_PASS: u8 = 1;
+const C_EDGE: u8 = 2;
+const C_LO: u8 = 3;
+/// Ayar çizgisi (tablosu yok, düz renk)
+const C_DIAL: u8 = 4;
+
 impl Ui {
-    pub fn new(fb: &mut Framebuffer) -> Self {
-        fb.buf.fill(th::BG);
-        let ui = Self {
+    /// Yalnızca hazırlar; ilk çizim için `repaint` çağrılır.
+    pub fn new() -> Self {
+        let set = Settings::default();
+        Self {
             smooth: vec![-130.0; W],
+            peak: vec![-200.0; W],
             floor: -125.0,
+            floor_tick: 0,
             bottom: -135.0,
-            palette: palette(0),
-            set: Settings::default(),
+            palette: palette(set.palette as usize),
+            set,
             spectrum_hidden: false,
+            covered: false,
             wf_dial: None,
             view: View { zoom: 1, if_hz: LO_OFFSET, ofs: 0 },
+            lo_avg: [f32::NAN; LO_REF + 1],
+            lo_fast: LO_FAST,
+            lo_dial: 0,
             labels: Vec::new(),
             label_hits: Vec::new(),
-            ft8_key: "FT8",
+            ft8_key: "off",
+            active: Vec::new(),
+            bar_taken: false,
+            hdr_all: true,
             wf_acc: vec![f32::MIN; W],
             wf_count: 0,
             col: vec![0.0; W],
             sorted: vec![0.0; W],
             ty: vec![0; W],
-            seg: vec![(0, 0); W],
-            pty: vec![0; W],
-            pseg: vec![(0, 0); W],
-            full_redraw: true,
-            force: vec![false; W],
+            seg: vec![NO_SEG; W],
+            old: vec![NO_SEG; W],
+            class: vec![C_PLAIN; W],
+            bg: core::array::from_fn(|_| vec![0; SPEC_H]),
+            fill: core::array::from_fn(|_| vec![0; SPEC_H]),
+            force: u32::MAX,
             cursor: None,
             pb: None,
-            bg: Framebuffer::layer(SPEC_H, th::SPEC_BG),
-            bgfill: Framebuffer::layer(SPEC_H, th::SPEC_BG),
             over: Framebuffer::layer(SPEC_H, 0),
+            over_tiles: vec![0; SPEC_H],
             layers_for: None,
             over_for: None,
             last: Hdr::default(),
             wf_h: WF_H,
-            cw_layer: Framebuffer::layer(PANEL_H, th::BG),
-            ft8_layer: Framebuffer::layer(WF_H, th::BG),
+            top: Framebuffer::layer(TOP_H, 0),
+            blank: Framebuffer::layer(TOP_H, 0),
+            cw_layer: Framebuffer::layer(PANEL_H, 0),
+            ft8_layer: Framebuffer::layer(WF_H, 0),
+            pop: Framebuffer::layer(480, 0),
             cal: 0.0,
             t_spec_us: 0,
             t_wf_us: 0,
             wf_lines: 0,
-        };
-        gfx::fill(fb, 0, WF_Y as i32, W as i32, WF_H as i32, 0);
-        ui.draw_keys(fb, &[]);
-        ui.draw_topbar(fb, "", false, "");
-        ui.draw_freq(fb, None);
-        ui.draw_band_card(fb, None);
-        ui.draw_smeter(fb, None);
-        ui.draw_chips(fb, "", None, 1);
-        ui
+        }
     }
 
-    // ------------------------------------------------------------ üst bölüm
+    // --------------------------------------------------------- üstteki LCD
 
     pub fn header(&mut self, fb: &mut Framebuffer, h: &Hdr) {
-        let old = core::mem::take(&mut self.last);
-        if h.status != old.status || h.ok != old.ok || h.net != old.net {
-            self.draw_topbar(fb, &h.status, h.ok, &h.net);
-            self.draw_utc(fb, &h.utc);
-        } else if h.utc != old.utc {
-            self.draw_utc(fb, &h.utc);
+        let old = core::mem::replace(&mut self.last, h.clone());
+        let all = core::mem::take(&mut self.hdr_all);
+        if all || h.dial != old.dial || h.step != old.step {
+            self.draw_freq(fb, h);
         }
-        if h.dial != old.dial {
-            self.draw_freq(fb, h.dial);
-            let band = |d: Option<u64>| d.map(|f| (crate::bands::band_of(f), crate::bands::segment(f)));
-            if band(h.dial) != band(old.dial) {
-                self.draw_band_card(fb, h.dial);
-            }
+        if all || h.mode != old.mode || h.filter != old.filter || h.dial.is_some() != old.dial.is_some() {
+            self.draw_mode(fb, h);
         }
-        if h.smeter != old.smeter {
-            self.draw_smeter(fb, h.smeter);
+        if all || h.smeter != old.smeter || h.tx.is_some() != old.tx.is_some() {
+            self.draw_s(fb, h);
         }
-        if h.mode != old.mode || h.bw != old.bw || h.zoom != old.zoom {
-            self.draw_chips(fb, &h.mode, h.bw, h.zoom);
+        if all || h.smeter != old.smeter || h.msg != old.msg || h.tx != old.tx || h.links != old.links {
+            self.draw_meter(fb, h);
         }
-        self.last = h.clone();
-    }
-
-    fn draw_topbar(&self, fb: &mut Framebuffer, status: &str, ok: bool, net: &str) {
-        gfx::fill(fb, 0, 0, W as i32, TOP_H, th::PN);
-        let x = text(fb, &F_B16, 12, 21, "QMXPan", th::CY);
-        text(fb, &F_B14, x + 12, 20, "PANADAPTER", th::TX);
-        // Durum: renkli nokta + yazı, ağ bilgisi en sağda
-        let nw = gfx::text_w(&F_R14, net);
-        let net_x = W as i32 - 12 - nw;
-        if !net.is_empty() {
-            text(fb, &F_R14, net_x, 20, net, th::MU);
+        if all || h.utc != old.utc {
+            self.draw_clock(fb, h);
         }
-        let sw = gfx::text_w(&F_B14, status);
-        let sx = net_x - 22 - sw;
-        let dot = if ok { th::GR } else { th::AM };
-        rrect(fb, sx - 13, 11, 8, 8, 4, dot);
-        text(fb, &F_B14, sx, 20, status, th::TX);
-    }
-
-    /// Üst şeritte, başlığın sağında UTC saati
-    fn draw_utc(&self, fb: &mut Framebuffer, utc: &str) {
-        gfx::fill(fb, UTC_X, 0, 128, TOP_H, th::PN);
-        let x = text(fb, &F_B12, UTC_X, 20, "UTC", th::MU);
-        if utc.is_empty() {
-            // Saat bilinmiyor: dokununca istasyon penceresinden kurulur
-            text(fb, &F_B14, x + 6, 20, "set clock", th::MU);
-        } else {
-            text(fb, &F_B16, x + 6, 21, utc, th::AM);
+        // Tuşların altındaki band ve mod da değişir
+        let band = |d: Option<u64>| d.map(crate::bands::band_of);
+        if !self.bar_taken && (h.mode != old.mode || band(h.dial) != band(old.dial)) {
+            let a = core::mem::take(&mut self.active);
+            self.draw_keys(fb, &a);
         }
     }
 
-    fn draw_freq(&self, fb: &mut Framebuffer, dial: Option<u64>) {
-        gfx::fill(fb, 0, TOP_H, BAND_X - 4, CHIP_Y - 4 - TOP_H, th::BG);
-        text(fb, &F_B12, 14, 50, "VFO A · CAT", th::MU);
-        match dial {
+    /// Boş LCD'yi gösterir; sıradaki `header` her parçayı baştan çizer
+    pub fn header_blank(&mut self, fb: &mut Framebuffer) {
+        blit(fb, &self.blank, 0);
+        self.hdr_all = true;
+    }
+
+    /// LCD'nin bir parçasını boş hâline döndürür
+    fn top_clear(&mut self, x: i32, y: i32, w: i32, h: i32) {
+        let (x0, x1) = (x.max(0) as usize, (x + w).min(W as i32) as usize);
+        for y in y as usize..(y + h) as usize {
+            self.top.buf[y * W + x0..y * W + x1].copy_from_slice(&self.blank.buf[y * W + x0..y * W + x1]);
+        }
+    }
+
+    /// LCD'nin bir parçasını ekrana kopyalar
+    fn top_show(&self, fb: &mut Framebuffer, x: i32, y: i32, w: i32, h: i32) {
+        let (x0, x1) = (x.max(0) as usize, (x + w).min(W as i32) as usize);
+        for y in y as usize..(y + h) as usize {
+            fb.buf[y * W + x0..y * W + x1].copy_from_slice(&self.top.buf[y * W + x0..y * W + x1]);
+        }
+    }
+
+    fn draw_freq(&mut self, fb: &mut Framebuffer, h: &Hdr) {
+        let w = col(C_MODE) - LP;
+        self.top_clear(0, 0, w, 50);
+        let (o, c) = (&mut self.top, tint(head().ink, |a| a.freq));
+        match h.dial {
             Some(f) => {
-                let s = fmt_freq(f);
-                let (main, tail) = s.split_at(s.len() - 4);
-                let x = text(fb, &F_D56, 12, FREQ_Y, main, th::TX);
-                let x = text(fb, &F_D36, x, FREQ_Y, tail, th::TX);
-                text(fb, &F_B14, x + 6, FREQ_Y, "MHz", th::MU);
+                dot(o, col(0), ROW1, "A", LP, head().ink);
+                dot(o, col(C_FREQ), ROW1, &format!("{:>10}", fmt_lcd(f)), LP, c);
+                // İmleç, QMX'teki gibi hücrenin 8. satırında
+                let k = match h.step {
+                    0..=9 => 9,
+                    10..=99 => 8,
+                    100..=999 => 7,
+                    _ => 5,
+                };
+                let w = if gfx::dark(c) { LP } else { LP - 1 };
+                for i in 0..5 {
+                    fill(o, col(C_FREQ + k) + i * LP, ROW1 + 7 * LP, w, LP - 1, c);
+                }
             }
             None => {
-                text(fb, &F_B16, 14, 84, "Waiting for QMX...", th::AM);
+                dot(o, col(0), ROW1, "QMXPan", LP, c);
             }
         }
+        self.top_show(fb, 0, 0, w, 50);
     }
 
-    fn draw_band_card(&self, fb: &mut Framebuffer, dial: Option<u64>) {
-        gfx::fill(fb, BAND_X, CARD_Y, BAND_W, CARD_H, th::BG);
-        rrect(fb, BAND_X, CARD_Y, BAND_W, CARD_H, 8, th::PN);
-        let cx = BAND_X + BAND_W / 2;
-        match dial.and_then(|f| crate::bands::band_of(f).map(|i| (i, f))) {
-            Some((i, f)) => {
-                text_c(fb, &F_B30, cx, CARD_Y + 38, &format!("{}m", crate::bands::BANDS[i].name), th::AM);
-                text_c(fb, &F_B12, cx, CARD_Y + 60, crate::bands::segment(f), th::GR);
-            }
-            None => {
-                text_c(fb, &F_B30, cx, CARD_Y + 38, "—", th::MU);
-                let sub = if dial.is_some() { "out of band" } else { "" };
-                text_c(fb, &F_B12, cx, CARD_Y + 60, sub, th::RD);
-            }
+    fn draw_mode(&mut self, fb: &mut Framebuffer, h: &Hdr) {
+        let (x, w) = (col(C_MODE) - LP, col(C_S) - col(C_MODE));
+        self.top_clear(x, 0, w, 50);
+        let (o, c) = (&mut self.top, head().ink);
+        if h.dial.is_some() {
+            let m = match h.mode.as_str() {
+                "DIGI-R" => "DG-R",
+                m if m.len() > 4 => "?",
+                m => m,
+            };
+            dot(o, col(C_MODE), ROW1, m, LP, tint(c, |a| a.mode));
+            dot(o, col(C_FILT), ROW1, &h.filter, LP, tint(c, |a| a.filter));
+        } else {
+            dot(o, col(C_MODE), ROW1, env!("CARGO_PKG_VERSION"), LP, c);
         }
+        self.top_show(fb, x, 0, w, 50);
     }
 
-    fn draw_smeter(&self, fb: &mut Framebuffer, dbm: Option<i32>) {
-        gfx::fill(fb, SM_X, CARD_Y, SM_W, CARD_H, th::BG);
-        rrect(fb, SM_X, CARD_Y, SM_W, CARD_H, 8, th::PN);
-        text(fb, &F_B12, SM_X + 14, CARD_Y + 18, "SIGNAL", th::MU);
-        // 22 bölme × 4 dB: S1 (-121 dBm) … S9 (-73) … S9+40 (-33)
-        let n = 22;
-        let bx = SM_X + 150;
-        let bw = SM_W - 164;
-        let lit = dbm.map_or(0, |d| ((d + 121 + 4) / 4).clamp(0, n));
-        for i in 0..n {
-            let x0 = bx + i * bw / n;
-            let x1 = bx + (i + 1) * bw / n - 2;
-            let c = if i < lit {
-                if i < 12 { th::GR } else { th::RD }
+    /// Sağ üst: S birimi; gönderirken ters renkte TX
+    fn draw_s(&mut self, fb: &mut Framebuffer, h: &Hdr) {
+        let (x, w) = (col(C_S) - LP, W as i32 - col(C_S) + LP);
+        self.top_clear(x, 0, w, 50);
+        let (o, t) = (&mut self.top, head());
+        let r = col(LCOLS) - LP;
+        if h.tx.is_some() {
+            fill(o, r - dot_w("TX", LP) - 6, ROW1 - 4, dot_w("TX", LP) + 11, 44, tint(t.ink, |a| a.bad));
+            dot_r(o, r, ROW1, "TX", LP, t.bg);
+        } else if let Some(d) = h.smeter {
+            let s = s_units(d as f32);
+            // S9'un üstünde yalnızca fazlası ("+20"): filtre ile arada boşluk kalsın
+            dot_r(o, r, ROW1, s.strip_prefix("S9").filter(|v| !v.is_empty()).unwrap_or(&s), LP, s_color(d, t.ink));
+        }
+        self.top_show(fb, x, 0, w, 50);
+    }
+
+    /// İkinci satırın solu: S-metre; gönderirken güç ve SWR; sorun varsa yazı
+    fn draw_meter(&mut self, fb: &mut Framebuffer, h: &Hdr) {
+        let (y0, w) = (50, col(C_CLK) - LP);
+        self.top_clear(0, y0, w, TOP_H as i32 - y0);
+        let (o, t) = (&mut self.top, head());
+        // Gönderirken güç ve SWR her yazıdan önce gelir
+        if let Some((a, b)) = h.msg.as_ref().filter(|_| h.tx.is_none()) {
+            fill(o, 0, y0, w, TOP_H as i32 - y0, t.bg);
+            dot(o, col(0), if b.is_empty() { 62 } else { 53 }, a, 3, tint(t.ink, |a| a.warn));
+            dot(o, col(0), 79, b, 2, t.mu);
+            self.top_show(fb, 0, y0, w, TOP_H as i32 - y0);
+            return;
+        }
+        if let Some((pwr, swr)) = h.tx {
+            let p = pwr.map_or("-".into(), |p| format!("{}.{}W", p / 10, p % 10));
+            let x = dot(o, col(0), ROW2, &format!("{p:<5} "), LP, tint(t.ink, |a| a.freq));
+            let s = match swr {
+                Some(s) => format!("SWR {}.{:02}{}", s / 100, s % 100, if s > 200 { "!" } else { "" }),
+                None => "SWR -".into(),
+            };
+            // SWR 3'ün üstünde ters renkte uyarır
+            if swr.is_some_and(|s| s > 300) {
+                fill(o, x - 6, ROW2 - 4, dot_w(&s, LP) + 11, 44, tint(t.ink, |a| a.bad));
+                dot(o, x, ROW2, &s, LP, t.bg);
+            } else if swr.is_some_and(|s| s > 200) {
+                dot(o, x, ROW2, &s, LP, tint(t.ink, |a| a.warn));
             } else {
-                th::LN
-            };
-            rrect(fb, x0, CARD_Y + 30, x1 - x0, 14, 2, c);
-        }
-        for (i, l) in [(0, "1"), (3, "3"), (6, "5"), (9, "7"), (12, "9"), (17, "+20"), (21, "+40")] {
-            let cx = bx + i * bw / n + bw / n / 2 - 1;
-            text_c(fb, &F_R11, cx, CARD_Y + 60, l, th::MU);
-        }
-        match dbm {
-            Some(d) => {
-                let x = text(fb, &F_B30, SM_X + 14, CARD_Y + 56, &s_units(d as f32), th::TX);
-                text(fb, &F_R14, x.max(SM_X + 60) + 8, CARD_Y + 56, &format!("{}{} dBm", if d < 0 { "−" } else { "" }, d.abs()), th::MU);
+                dot(o, x, ROW2, &s, LP, tint(t.ink, |a| a.ok));
             }
-            None => {
-                text(fb, &F_B30, SM_X + 14, CARD_Y + 56, "—", th::MU);
+        } else {
+            // S1 (-121 dBm) … S9 (-73) … S9+40 (-33); altta cetvel
+            fill(o, 0, ROW2 + 4 * LP, col(C_LINK) - LP, 27, t.bg);
+            let lit = h.smeter.map_or(0, |d| ((d + 121) * SEG_N + 44).div_euclid(88).clamp(0, SEG_N));
+            let sx = |i: i32| col(i / 5) + i % 5 * LP;
+            for i in 0..lit {
+                let c = s_color(i * 88 / SEG_N - 121, t.ink);
+                if gfx::dark(t.ink) {
+                    fill(o, sx(i), ROW2, LP - 1, 4 * LP - 1, c);
+                } else {
+                    for j in 0..4 {
+                        fill(o, sx(i), ROW2 + j * LP, LP - 1, LP - 1, c);
+                    }
+                }
+            }
+            for (db, l) in [(0, "1"), (12, "3"), (24, "5"), (36, "7"), (48, "9"), (68, "+20"), (88, "+40")] {
+                let x = sx((db * SEG_N / 88).min(SEG_N - 1));
+                fill(o, x, ROW2 + 4 * LP, 2, 3, t.ink);
+                let half = dot_w(l, 2) / 2;
+                dot_c(o, (x + 1).clamp(LX + half, col(C_LINK) - LP - half - 6), ROW2 + 5 * LP, l, 2, if db > 48 { s_color(db - 121, t.ink) } else { t.ink });
             }
         }
+        // Bağlantılar: koyu var, soluk hazırlanıyor, silik yok
+        fill(o, col(C_LINK) - 1, y0, 2 * 6 * LP, TOP_H as i32 - y0, t.bg);
+        let n = if crate::shared::ONLINE { 3 } else { 1 };
+        for (i, (x, y, l)) in [(0, 54, "IQ"), (4, 76, "WiFi"), (30, 54, "DX")].into_iter().enumerate().take(n) {
+            dot(o, col(C_LINK) + x, y, l, 2, [t.ln, tint(t.mu, |a| a.warn), tint(t.ink, |a| a.ok)][h.links[i].min(2) as usize]);
+        }
+        self.top_show(fb, 0, y0, w, TOP_H as i32 - y0);
     }
 
-    fn draw_chips(&self, fb: &mut Framebuffer, mode: &str, bw: Option<u32>, zoom: u32) {
-        gfx::fill(fb, 0, CHIP_Y - 2, W as i32, CHIP_H + 4, th::BG);
-        for (i, m) in MODES.iter().enumerate() {
-            let x = MODE_X + i as i32 * MODE_STEP;
-            let sel = *m == mode;
-            rrect(fb, x, CHIP_Y, MODE_W, CHIP_H, 13, if sel { th::CY } else { th::PN2 });
-            text_c(fb, &F_B14, x + MODE_W / 2, CHIP_Y + 18, m, if sel { th::ON_CY } else { th::TX });
-        }
-        let chip = |fb: &mut Framebuffer, x: i32, w: i32, l: &str, v: &str, c: u16| {
-            rrect(fb, x, CHIP_Y, w, CHIP_H, 13, th::PN);
-            text(fb, &F_B12, x + 12, CHIP_Y + 17, l, th::MU);
-            text_r(fb, &F_B14, x + w - 12, CHIP_Y + 18, v, c);
-        };
-        let bwv = passband(mode, bw).map(|(a, b)| b - a);
-        let bws = match bwv {
-            Some(v) if v >= 1000 => format!("{:.1} kHz", v as f32 / 1000.0),
-            Some(v) => format!("{v} Hz"),
-            None => "—".into(),
-        };
-        chip(fb, INFO_X, 112, "BW", &bws, th::CY);
-        chip(fb, INFO_X + 120, 112, "SPAN", &format!("{} kHz", 48 / zoom.max(1)), if zoom > 1 { th::CY } else { th::TX });
-        if !MODES.contains(&mode) && !mode.is_empty() {
-            chip(fb, INFO_X + 240, 112, "MODE", mode, th::AM);
-        }
+    fn draw_clock(&mut self, fb: &mut Framebuffer, h: &Hdr) {
+        let (x, y0) = (col(C_CLK) - LP, 50);
+        let w = W as i32 - x;
+        self.top_clear(x, y0, w, TOP_H as i32 - y0);
+        // Saat bilinmiyorsa: dokununca istasyon penceresinden kurulur
+        let s = if h.utc.is_empty() { "set time" } else { &h.utc };
+        dot(&mut self.top, col(C_CLK), ROW2, s, LP, head().ink);
+        self.top_show(fb, x, y0, w, TOP_H as i32 - y0);
     }
 
-    /// Tuş çubuğu; `active` içindeki tuşlar camgöbeği (açık) gösterilir.
-    pub fn draw_keys(&self, fb: &mut Framebuffer, active: &[Key]) {
-        gfx::fill(fb, 0, KEY_Y - 4, W as i32, 480 - KEY_Y + 4, th::BG);
-        for (i, (k, label, enabled)) in KEYS.iter().enumerate() {
-            let x = key_x(i);
-            let on = active.contains(k);
-            let (bg, fg) = match (enabled, on) {
-                (true, true) => (th::CY, th::ON_CY),
-                (true, false) => (th::PN2, th::TX),
-                _ => (th::PN, th::LN),
+    /// Tuş çubuğu; `active` içindeki tuşlar açık gösterilir.
+    pub fn draw_keys(&mut self, fb: &mut Framebuffer, active: &[Key]) {
+        self.active = active.to_vec();
+        self.bar_taken = false;
+        let zoom = format!("x{}", self.view.zoom);
+        let band = match self.last.dial.map(crate::bands::band_of) {
+            Some(Some(i)) => format!("{}m", crate::bands::BANDS[i].name),
+            Some(None) => "other".into(),
+            None => "-".into(),
+        };
+        let on = |k: Key| active.contains(&k);
+        let keys: [(&str, &str, bool); 6] = core::array::from_fn(|i| {
+            let (k, label) = KEYS[i];
+            let val = match k {
+                Key::Band => band.as_str(),
+                Key::Mode if self.last.mode.is_empty() || self.last.mode == "?" => "-",
+                Key::Mode => self.last.mode.as_str(),
+                Key::Ft8 => self.ft8_key,
+                Key::Cw => if on(k) { "on" } else { "off" },
+                Key::Zoom => zoom.as_str(),
+                Key::Menu => "",
             };
-            rrect(fb, x, KEY_Y, 125, KEY_H, 7, bg);
-            let zl;
-            let label = if *k == Key::Zoom && self.view.zoom > 1 {
-                zl = format!("ZOOM x{}", self.view.zoom);
-                zl.as_str()
-            } else if *k == Key::Ft8 {
-                self.ft8_key
-            } else {
-                label
-            };
-            text_c(fb, &F_B14, x + 62, KEY_Y + 20, label, fg);
-        }
+            (label, val, on(k) || (k == Key::Zoom && self.view.zoom > 1))
+        });
+        draw_bar(fb, &keys);
+    }
+
+    /// Tuş çubuğunu DISPLAY penceresi kullanacak; `draw_keys` geri alır.
+    pub fn take_bar(&mut self) {
+        self.bar_taken = true;
     }
 
     /// Şelale alanındaki paneli seçer: CW metni şelalenin altında küçük bir
@@ -571,10 +764,8 @@ impl Ui {
         };
         if h != self.wf_h {
             self.wf_h = h;
-            gfx::fill(fb, 0, WF_Y as i32, W as i32, WF_H as i32, if h == WF_H { 0 } else { th::BG });
-            if h > 0 {
-                gfx::fill(fb, 0, WF_Y as i32, W as i32, h as i32, 0);
-            }
+            fill(fb, 0, WF_Y as i32, W as i32, WF_H as i32, th().bg);
+            fill(fb, 0, WF_Y as i32, W as i32, h as i32, self.palette[0]);
             self.wf_dial = None;
         }
     }
@@ -582,55 +773,50 @@ impl Ui {
     /// FT8 listesi: başlık satırı ve en yeni mesajlar (en yeni üstte)
     pub fn draw_ft8_panel(&mut self, out: &mut Framebuffer, msgs: &[crate::ft8::Msg], st: &crate::ft8::Status, mycall: &str) {
         // Ekran dışı katmanda hazırlanır, tek seferde kopyalanır (titreme olmasın)
-        let fb = &mut self.ft8_layer;
-        let y0 = 0;
-        let h = WF_H as i32;
-        gfx::fill(fb, 0, y0, W as i32, h, th::BG);
-        rrect(fb, 4, y0 + 2, W as i32 - 8, h - 4, 8, th::PN);
-        rrect(fb, 12, y0 + 6, 40, 16, 8, th::AM);
-        text_c(fb, &F_B12, 32, y0 + 18, "FT8", th::ON_AM);
-        let head = if !st.time_ok {
-            if crate::shared::ONLINE {
-                "waiting for UTC time (WiFi) - or tap UTC at the top to set the clock".to_string()
-            } else {
-                "clock not set - tap UTC at the top to set it".to_string()
-            }
+        let (fb, t) = (&mut self.ft8_layer, th());
+        fb.buf.fill(t.bg);
+        let info = if !st.time_ok {
+            "clock not set - tap the time at the top".to_string()
         } else if st.last_slot.is_empty() {
-            "listening - first decode after the next 15 s slot".to_string()
+            "listening, first decode after the next 15 s slot".to_string()
         } else {
             format!(
-                "last slot {}:{}:{} UTC · {} decodes · {} ms",
-                &st.last_slot[0..2.min(st.last_slot.len())],
+                "slot {}:{}:{}   {} decodes   {:.1} s",
+                st.last_slot.get(0..2).unwrap_or(""),
                 st.last_slot.get(2..4).unwrap_or(""),
                 st.last_slot.get(4..6).unwrap_or(""),
                 st.count,
-                st.decode_ms
+                st.decode_ms as f32 / 1000.0
             )
         };
-        text(fb, &F_R11, 62, y0 + 18, &head, th::MU);
-        // Sütun başlıkları
-        let cols = [(14, "UTC"), (78, "dB"), (118, "DT"), (162, "Hz"), (214, "Message")];
-        let hy = y0 + 34;
-        for (x, l) in cols {
-            text(fb, &F_B12, x, hy, l, th::LN);
+        // Başlık şeridi: sütun adları ve son dilim
+        fill(fb, 0, 2, W as i32, 20, t.key);
+        for (x, l) in [(12, "UTC"), (108, "dB"), (156, "DT"), (230, "Hz"), (270, "Message")] {
+            dot(fb, x, 5, l, 2, t.mu);
         }
-        let row_h = 16;
-        for (i, m) in msgs.iter().take(5).enumerate() {
-            let y = hy + 17 + i as i32 * row_h;
+        dot_r(fb, W as i32 - 10, 5, &info, 2, t.mu);
+        for (i, m) in msgs.iter().take(7).enumerate() {
+            let y = 26 + i as i32 * 19;
             let fresh = m.slot == st.last_slot;
-            let base = if fresh { th::TX } else { th::MU };
-            let msg_c = if !mycall.is_empty() && m.text.contains(mycall) {
-                th::AM
+            // Bizi çağıran satır ters renkte
+            let mine = !mycall.is_empty() && m.text.contains(mycall);
+            if mine {
+                fill(fb, 4, y - 2, W as i32 - 8, 18, t.sel);
+            }
+            let c = if mine {
+                t.on_sel
+            } else if !fresh {
+                t.mu
             } else if m.text.starts_with("CQ ") {
-                th::GR
+                tint(t.ink, |a| a.ok)
             } else {
-                base
+                t.ink
             };
-            text(fb, &F_R14, 14, y, &m.slot, base);
-            text_r(fb, &F_R14, 100, y, &format!("{:+}", m.snr), base);
-            text_r(fb, &F_R14, 146, y, &format!("{:.1}", m.dt), base);
-            text_r(fb, &F_R14, 200, y, &format!("{:.0}", m.freq), base);
-            text(fb, &F_B14, 214, y, &m.text, msg_c);
+            dot(fb, 12, y, &m.slot, 2, c);
+            dot_r(fb, 130, y, &format!("{:+}", m.snr), 2, c);
+            dot_r(fb, 190, y, &format!("{:.1}", m.dt), 2, c);
+            dot_r(fb, 254, y, &format!("{:.0}", m.freq), 2, c);
+            dot(fb, 270, y, &m.text, 2, c);
         }
         blit(out, &self.ft8_layer, WF_Y);
     }
@@ -638,72 +824,95 @@ impl Ui {
     /// CW paneli: durum satırı ve çözülen metnin son kısmı (sağdan akar).
     pub fn draw_cw_panel(&mut self, out: &mut Framebuffer, txt: &str, st: &crate::cw::Stat, dial: Option<u64>) {
         // Ekran dışı katmanda hazırlanır, tek seferde kopyalanır (titreme olmasın)
-        let fb = &mut self.cw_layer;
-        let y = 2;
-        let h = PANEL_H as i32 - 4;
-        gfx::fill(fb, 0, y - 2, W as i32, h + 4, th::BG);
-        rrect(fb, 4, y, W as i32 - 8, h, 8, th::PN);
-        // Sol: CW rozeti, ton ışığı ve hız
-        rrect(fb, 12, y + 7, 38, 18, 9, th::CY);
-        text_c(fb, &F_B12, 31, y + 20, "CW", th::ON_CY);
-        rrect(fb, 58, y + 11, 10, 10, 5, if st.key { th::GR } else { th::LN });
+        let (fb, t) = (&mut self.cw_layer, th());
+        fb.buf.fill(t.key);
+        fill(fb, 0, 0, W as i32, 1, t.ln);
+        // Ton ışığı ve hız
+        fill(fb, 12, 6, 10, 10, if st.key { tint(t.ink, |a| a.warn) } else { t.key2 });
         let info = if st.wpm > 0 {
-            let rx = dial.map(|d| d as i64 + st.tone_hz as i64 - 700);
-            match rx {
-                Some(f) => format!("{} WPM · {} dB · {}", st.wpm, st.snr_db, fmt_freq(f as u64)),
-                None => format!("{} WPM · {} dB", st.wpm, st.snr_db),
-            }
+            let rx = dial.map(|d| fmt_lcd((d as i64 + st.tone_hz as i64 - 700).max(0) as u64));
+            format!("{} WPM   {} dB   {}", st.wpm, st.snr_db, rx.unwrap_or_default())
         } else {
             "listening...".to_string()
         };
-        text(fb, &F_R11, 12, y + 41, &info, th::MU);
-        // Metin: son kısmı, en fazla panel genişliği kadar
-        let maxw = W as i32 - 8 - 260;
-        let mut start = txt.len();
-        for (i, _) in txt.char_indices().rev() {
-            if gfx::text_w(&F_B16, &txt[i..]) > maxw {
-                break;
-            }
-            start = i;
-        }
-        text_r(fb, &F_B16, W as i32 - 18, y + 30, &txt[start..], th::TX);
+        dot(fb, 32, 5, &info, 2, t.mu);
+        // Metin: son kısmı, panel genişliği kadar
+        let max = ((W as i32 - 24) / 18) as usize;
+        let n = txt.chars().count();
+        let tail: String = txt.chars().skip(n.saturating_sub(max)).collect();
+        dot_r(fb, W as i32 - 12, 25, &tail, 3, tint(t.ink, |a| a.ok));
         blit(out, &self.cw_layer, WF_Y + WF_H - PANEL_H);
     }
 
     // ------------------------------------------------------------- ölçek
 
-    /// Frekans ölçeği: etiket aralığı büyütmeye göre (×1: 5 kHz … ×8: 500 Hz)
+    /// Bant planı şeridi ve frekans ölçeği (×1: 10 kHz'de bir yazı … ×16: 500 Hz)
     pub fn scale(&self, fb: &mut Framebuffer, dial: Option<u64>) {
-        gfx::fill(fb, 0, SCALE_Y as i32, W as i32, SCALE_H as i32, th::BG);
+        let (y0, t) = (SCALE_Y as i32, th());
+        fill(fb, 0, y0, W as i32, SCALE_H as i32, t.bg);
         let Some(dial) = dial else { return };
         let v = self.view;
-        let (major, minor): (i64, i64) = match v.zoom {
-            1 => (5000, 1000),
-            2 => (2000, 500),
-            4 => (1000, 200),
-            _ => (500, 100),
-        };
         let left = v.center(dial) - v.px_to_hz(W as i64 / 2);
         let right = left + v.px_to_hz(W as i64);
+        if self.set.plan > 0 {
+            use crate::bands::{Seg, PLAN_R1};
+            for &(a, b, k) in PLAN_R1.iter() {
+                let (a, b) = (a as i64 * 1000, b as i64 * 1000);
+                if b <= left || a >= right {
+                    continue;
+                }
+                let x0 = v.hz_to_px((a - left).max(0)) as i32;
+                let x1 = v.hz_to_px(b.min(right) - left) as i32;
+                // Tek renkli LCD'de bölümler desenle ayrılır:
+                // CW noktalı, dijital kesik, fonik dolu, radyo feneri kalın
+                let (on, step, h) = match k {
+                    Seg::Cw => (2, 5, 3),
+                    Seg::Digi => (9, 12, 3),
+                    Seg::Beacon => (1, 1, 5),
+                    Seg::Phone => (1, 1, 3),
+                };
+                // Renkli ekranda bölümü renk anlatır, şerit düz çizilir
+                let (on, step, c) = match gfx::plan_colors() {
+                    Some(p) => (1, 1, p[k as usize]),
+                    None => (on, step, t.mu),
+                };
+                let mut x = x0;
+                while x < x1 - 1 {
+                    fill(fb, x, y0, on.min(x1 - 1 - x), h, c);
+                    x += step;
+                }
+            }
+        }
+        let y1 = y0 + PLAN_H as i32;
+        let (major, minor): (i64, i64) = match v.zoom {
+            1 => (10_000, 1000),
+            2 => (5000, 500),
+            4 => (2000, 200),
+            8 => (1000, 100),
+            _ => (500, 100),
+        };
         let mut f = (left / minor + 1) * minor;
         while f < right {
             let x = v.hz_to_px(f - left) as i32;
             let is_major = f % major == 0;
-            gfx::fill(fb, x, SCALE_Y as i32, 1, if is_major { 5 } else { 3 }, th::MU);
+            fill(fb, x, y1, 1, if is_major { 5 } else { 3 }, if is_major { t.ink } else { t.mu });
             if is_major {
                 let s = if major >= 1000 {
-                    format!("{}.{:03}", f / 1_000_000, (f / 1000) % 1000)
+                    format!("{},{:03}", f / 1_000_000, (f / 1000) % 1000)
                 } else {
-                    format!("{}.{:03}.{}", f / 1_000_000, (f / 1000) % 1000, (f % 1000) / 100)
+                    format!("{},{:03},{:03}", f / 1_000_000, (f / 1000) % 1000, f % 1000)
                 };
-                text_c(fb, &F_R11, x, SCALE_Y as i32 + 17, &s, th::MU);
+                let half = dot_w(&s, 2) / 2;
+                if x >= half && x + half < W as i32 {
+                    dot_c(fb, x, y1 + 7, &s, 2, t.ink);
+                }
             }
             f += minor;
         }
-        // Ayar işareti: kehribar üçgen
+        // Ayar işareti: üçgen
         let dx = v.dial_x();
         for dy in 0..6 {
-            gfx::fill(fb, dx - 5 + dy, SCALE_Y as i32 + dy, 11 - 2 * dy, 1, th::AM);
+            fill(fb, dx - 5 + dy, y1 + dy, 12 - 2 * dy, 1, t.dial);
         }
     }
 
@@ -719,7 +928,7 @@ impl Ui {
             .map(|h| h.4)
     }
 
-    /// FT8 tuşunun yazısı ("FT8", "FT8 LIST", "FT8 WF")
+    /// FT8 tuşunun yazısı altındaki durum ("off", "list", "WF")
     pub fn set_ft8_key(&mut self, s: &'static str) {
         self.ft8_key = s;
     }
@@ -729,7 +938,6 @@ impl Ui {
         if labels != self.labels {
             self.labels = labels;
             self.over_for = None;
-            self.full_redraw = true;
         }
     }
 
@@ -761,36 +969,43 @@ impl Ui {
         self.view = v;
         self.layers_for = None;
         self.over_for = None;
-        self.full_redraw = true;
         self.smooth.fill(-130.0);
+        self.reset_peak();
         self.clear_waterfall(fb);
     }
 
     // --------------------------------------------------- ayarlar ve durum
 
-    pub fn redraw_all(&mut self) {
-        self.full_redraw = true;
+    /// Tepe çizgisini sıfırlar (band, büyütme ya da ayar değişince)
+    pub fn reset_peak(&mut self) {
+        self.peak.fill(-200.0);
     }
 
     /// Başka bir sayfa açılırken: şelale alanına artık çizim yapılmasın
     /// (görünüm değişse bile clear_waterfall o sayfayı bozmasın).
     pub fn suspend(&mut self) {
         self.wf_h = 0;
+        self.bar_taken = true;
+        self.hdr_all = true;
     }
 
-    /// Başka bir sayfadan dönünce panadapter ekranını baştan kurar
-    /// (tuşlar ve şelale paneli çağıran tarafta).
+    /// Panadapter ekranını baştan kurar: açılışta, başka bir sayfadan dönünce ve
+    /// renk düzeni değişince (tuşlar ve şelale paneli çağıran tarafta).
     pub fn repaint(&mut self, fb: &mut Framebuffer) {
-        fb.buf.fill(th::BG);
-        self.last = Hdr::default();
-        self.draw_topbar(fb, "", false, "");
-        self.draw_freq(fb, None);
-        self.draw_band_card(fb, None);
-        self.draw_smeter(fb, None);
-        self.draw_chips(fb, "", None, self.view.zoom);
-        self.last.zoom = self.view.zoom;
-        self.full_redraw = true;
+        let h = head();
+        self.blank.buf.fill(h.bg);
+        for r in [ROW1, ROW2] {
+            for c in 0..LCOLS {
+                gfx::cell(&mut self.blank, col(c), r, LP, h.cell);
+            }
+        }
+        self.top.buf.copy_from_slice(&self.blank.buf);
+        fb.buf.fill(th().bg);
+        blit(fb, &self.top, 0);
+        self.hdr_all = true;
+        self.layers_for = None;
         self.over_for = None;
+        self.force = u32::MAX;
         self.wf_h = usize::MAX;
     }
 
@@ -806,28 +1021,61 @@ impl Ui {
         self.set
     }
 
-    pub fn apply_settings(&mut self, s: Settings) {
-        if s.palette != self.set.palette {
+    /// Ayarları uygular; renk düzeni değiştiyse `true` (ekran baştan çizilmeli).
+    pub fn apply_settings(&mut self, s: Settings) -> bool {
+        let reskin = s.skin as u8 != gfx::skin();
+        gfx::set_skin(s.skin);
+        if reskin || s.palette != self.set.palette {
             self.palette = palette(s.palette as usize);
         }
         if s.spec_range != self.set.spec_range {
-            self.full_redraw = true;
             self.layers_for = None;
         }
+        if s.peak != self.set.peak {
+            self.reset_peak();
+        }
         self.set = s;
+        reskin
+    }
+
+    pub fn set_covered(&mut self, c: bool) {
+        self.covered = c;
     }
 
     pub fn set_spectrum_hidden(&mut self, hidden: bool) {
         self.spectrum_hidden = hidden;
         if !hidden {
-            self.full_redraw = true;
+            self.force = u32::MAX;
         }
     }
 
     /// Şelaleyi tamamen siler (band değişince eski bandın izleri kalmasın).
     pub fn clear_waterfall(&mut self, fb: &mut Framebuffer) {
-        fb.buf[WF_Y * W..(WF_Y + self.wf_h) * W].fill(0);
+        if !self.covered {
+            let h = self.wf_h.min(WF_H);
+            fb.buf[WF_Y * W..(WF_Y + h) * W].fill(self.palette[0]);
+        }
         self.wf_dial = None;
+    }
+
+    /// Spektrumu örten pencere kapanınca onun ve ölçeğin alanını temizler.
+    pub fn clear_spectrum(&self, fb: &mut Framebuffer) {
+        fill(fb, 0, SPEC_Y as i32, W as i32, (WF_Y - SPEC_Y) as i32, th().bg);
+    }
+
+    /// Bir pencereyi ekran dışında hazırlayıp [y0, y1) satırlarını tek seferde
+    /// ekrana kopyalar (titreme olmasın).
+    pub fn popup(&mut self, fb: &mut Framebuffer, (y0, y1): (i32, i32), draw: impl FnOnce(&mut Framebuffer)) {
+        draw(&mut self.pop);
+        let r = y0 as usize * W..y1 as usize * W;
+        fb.buf[r.clone()].copy_from_slice(&self.pop.buf[r]);
+    }
+
+    /// Ekranın o anki hâlini pencere katmanına kopyalar (ağdan ekran görüntüsü).
+    /// Katman ömür boyu ayrılmıştır; sıradaki pencere çizimine dek değişmez.
+    pub fn snapshot(&mut self, fb: &Framebuffer) -> *mut u16 {
+        self.pop.buf.copy_from_slice(fb.buf);
+        self.pop.buf.as_mut_ptr()
     }
 
     pub fn set_cursor(&mut self, x: Option<usize>) {
@@ -836,7 +1084,7 @@ impl Ui {
         }
         for c in [self.cursor, x].into_iter().flatten() {
             if c < W {
-                self.force[c] = true;
+                self.force |= 1 << (c / TILE);
             }
         }
         self.cursor = x.filter(|&c| c < W);
@@ -866,71 +1114,54 @@ impl Ui {
         r
     }
 
-    // --------------------------------------------------- spektrum katmanları
+    // --------------------------------------------------- spektrum tabloları
 
-    /// Zemin katmanı: panel, dB ızgarası ve etiketleri, geçiş bandı, LO bölgesi.
-    /// Dolgu katmanı: aynısının üstüne %14 camgöbeği.
+    /// Zemin tabloları: sütun sınıfları (geçiş bandı, LO, ayar çizgisi) ve her
+    /// sınıf için satır satır zemin/dolgu rengi. Katman yerine tablo: PSRAM'den
+    /// okuma olmaz, spektrum çizimi iç RAM'de hazırlanır.
     // Xtensa LLVM 'Cannot select: Constant' hatasından kaçınmak için satır içine alınmaz
     #[inline(never)]
     fn build_layers(&mut self) {
-        let grid_rows = self.grid_rows();
-        let bg = &mut self.bg;
-        bg.buf.fill(th::BG);
-        rrect(bg, 0, 0, W as i32, SPEC_H as i32, 8, th::SPEC_BG);
-        // Geçiş bandı: %13 kehribar
-        if let Some((p0, p1)) = self.pb {
-            for y in 0..SPEC_H {
-                for x in p0..=p1 {
-                    let i = y * W + x;
-                    bg.buf[i] = blend(bg.buf[i], th::AM, 34);
+        let (grid, th) = (self.grid(), th());
+        for y in 0..SPEC_H {
+            let on_grid = grid.iter().any(|g| g.0 == y);
+            // Dolgu alta doğru söner
+            let (a0, a1) = th.fill_a;
+            let fa = (a0 * (SPEC_H - y) as u32 + a1 * y as u32) * 255 / (100 * SPEC_H as u32);
+            for c in 0..CLASSES {
+                let mut p = match c as u8 {
+                    C_PASS => blend(th.bg, th.ink, 33),
+                    C_EDGE => blend(th.bg, th.ink, 80),
+                    _ => th.bg,
+                };
+                if on_grid && c as u8 != C_LO {
+                    p = blend(p, th.grid, 170);
                 }
+                self.bg[c][y] = p;
+                self.fill[c][y] = blend(p, th.fill, fa);
             }
         }
-        // LO bölgesi (yalnız ×1'de görünür): koyu zemin üstüne çapraz tarama
         let v = self.view;
-        if let Some((l0, l1)) = v.lo_region() {
-            for y in 0..SPEC_H {
-                for x in l0..=l1 {
-                    let hatch = (x + y) % 7 == 0;
-                    bg.buf[y * W + x] = if hatch { th::LO_HATCH } else { th::LO_BG };
-                }
-            }
-            text_c(bg, &F_R11, W as i32 / 2, 14, "LO", th::MU);
+        for x in 0..W {
+            self.class[x] = match self.pb {
+                _ if v.in_lo(x) => C_LO,
+                Some((a, b)) if x == a || x == b => C_EDGE,
+                Some((a, b)) if x > a && x < b => C_PASS,
+                _ => C_PLAIN,
+            };
         }
-        // 10 dB'de bir ızgara çizgisi (etiketleri üst katmanda, iz üstlerini örtmesin)
-        for y in grid_rows {
-            for x in 0..W {
-                if !v.in_lo(x) {
-                    let i = y * W + x;
-                    bg.buf[i] = blend(bg.buf[i], th::LN, 200);
-                }
-            }
-        }
-        // Geçiş bandı kenarları
-        if let Some((p0, p1)) = self.pb {
-            for y in 0..SPEC_H {
-                for x in [p0, p1] {
-                    let i = y * W + x;
-                    bg.buf[i] = blend(bg.buf[i], th::AM, 140);
-                }
-            }
-        }
-        for i in 0..W * SPEC_H {
-            self.bgfill.buf[i] = blend(self.bg.buf[i], th::CY, 36);
-        }
+        let dx = v.dial_x().clamp(0, W as i32 - 2) as usize;
+        self.class[dx] = C_DIAL;
+        self.class[dx + 1] = C_DIAL;
     }
 
-    /// Izgara çizgilerinin katman içindeki satırları ve dB değerleri (10 dB'de bir)
+    /// Izgara çizgilerinin satırları ve dB değerleri (10 dB'de bir)
     fn grid(&self) -> Vec<(usize, f32)> {
-        let bottom = self.bottom;
-        let range = self.set.spec_range as f32;
-        // draw_spectrum'daki to_y ile aynı ölçek (katman koordinatı)
-        let to_y = |v: f32| (SPEC_H - 3) as f32 - (v - bottom) / range * (SPEC_H - 8) as f32;
         let mut out = Vec::new();
-        let mut g = (bottom / 10.0).ceil() * 10.0;
-        while g < bottom + range {
-            let y = to_y(g).round();
-            if y >= 6.0 && y < (SPEC_H - 2) as f32 {
+        let mut g = (self.bottom / 10.0).ceil() * 10.0;
+        while g < self.bottom + self.set.spec_range as f32 {
+            let y = self.to_y16(g) / 16;
+            if (8..SPEC_H as i32 - 8).contains(&y) {
                 out.push((y as usize, g));
             }
             g += 10.0;
@@ -938,94 +1169,133 @@ impl Ui {
         out
     }
 
-    fn grid_rows(&self) -> Vec<usize> {
-        self.grid().into_iter().map(|(y, _)| y).collect()
+    /// dB değerinin spektrumdaki satırı, 1/16 piksel
+    #[inline]
+    fn to_y16(&self, v: f32) -> i32 {
+        let t = ((v - self.bottom) / self.set.spec_range as f32).clamp(0.0, 1.0);
+        (((SPEC_H - 4) as f32 - t * (SPEC_H - 10) as f32) * 16.0) as i32
     }
 
-    /// Üst katman: dBm etiketleri (koyu zeminli), ayar frekansında kesikli
-    /// kehribar çizgi ve frekans etiketi. İzin üstünde kalır.
+    /// Üst katman: dBm etiketleri ve istasyon etiketleri. İzin üstünde kalır.
     // Xtensa LLVM 'Cannot select: Constant' hatasından kaçınmak için satır içine alınmaz
     #[inline(never)]
     fn build_overlay(&mut self, dial: Option<u64>) {
-        // Eski etiketin kapladığı sütunlar yeniden çizilsin
-        let dxu = self.view.dial_x() as usize;
-        for x in dxu - 45..=(dxu + 45).min(W - 1) {
-            self.force[x] = true;
-        }
         let grid = self.grid();
         let cal = self.cal;
-        let o = &mut self.over;
+        let (o, th) = (&mut self.over, th());
         o.buf.fill(0);
-        for (y, g) in grid {
-            let dbm = (g + cal).round() as i32;
-            let s = format!("{}{}", if dbm < 0 { "−" } else { "" }, dbm.abs());
-            let w = gfx::text_w(&F_R11, &s) + 8;
-            let yy = y as i32;
-            gfx::fill(o, 2, yy - 7, w, 13, th::SPEC_BG);
-            rrect(o, 2, yy - 7, w, 13, 4, th::PN);
-            text(o, &F_R11, 6, yy + 4, &s, th::MU);
-        }
-        let dx = self.view.dial_x();
-        // Kesikli çizgi. Adım black_box ile gizlenir: LLVM'in Xtensa arka ucu bu
-        // döngüden türettiği 40·W = 32000 sabitini seçemeyip derlemeyi kesiyordu.
-        let stride = core::hint::black_box(W);
-        let mut i = 20 * stride + dx as usize;
-        for y in 20..SPEC_H {
-            if y % 7 < 4 {
-                o.buf[i] = th::AM;
+        let mut mask = vec![0u32; SPEC_H];
+        // (x, y, w, h) alanının geçtiği dilimleri işaretle
+        let mut mark = |x: i32, y: i32, w: i32, h: i32| {
+            let (t0, t1) = (x.max(0) as usize / TILE, (x + w - 1).clamp(0, W as i32 - 1) as usize / TILE);
+            for m in &mut mask[y.max(0) as usize..((y + h).max(0) as usize).min(SPEC_H)] {
+                for t in t0..=t1 {
+                    *m |= 1 << t;
+                }
             }
-            i += stride;
+        };
+        for (y, g) in grid.into_iter().step_by(2) {
+            let dbm = (g + cal).round() as i32;
+            let s = format!("{}{}", if dbm < 0 { "-" } else { "" }, dbm.abs());
+            let y = y as i32;
+            let w = dot_w(&s, 2) + 6;
+            fill(o, 2, y - 8, w, 17, th.bg);
+            dot(o, 5, y - 7, &s, 2, th.mu);
+            mark(2, y - 8, w, 17);
         }
         // İstasyon etiketleri: frekans sırasıyla, çakışmayacak şekilde 3 satıra
+        let mut hits = Vec::new();
         if let Some(d) = dial {
             let v = self.view;
+            let dx = v.dial_x();
             let mut placed: Vec<(i32, &Label)> = self
                 .labels
                 .iter()
                 .map(|l| (dx + v.hz_to_px(l.rf as i64 - d as i64) as i32, l))
-                .filter(|(x, _)| (40..W as i32 - 10).contains(x))
+                .filter(|(x, _)| (56..W as i32 - 10).contains(x))
                 .collect();
             placed.sort_by_key(|(x, _)| *x);
-            let mut row_end = [i32::MIN; 3];
-            let mut hits = Vec::new();
+            let mut row_end = [i32::MIN / 2; 3];
             for (x, l) in placed {
-                let w = gfx::text_w(&F_R11, &l.text) + 8;
-                let x0 = (x - w / 2).clamp(38, W as i32 - w - 2);
-                if let Some(r) = (0..3).find(|&r| row_end[r] + 3 < x0) {
-                    row_end[r] = x0 + w;
-                    let y = 22 + r as i32 * 15;
-                    hits.push((x0, SPEC_Y as i32 + y, x0 + w, SPEC_Y as i32 + y + 13, l.rf));
-                    gfx::fill(o, x0, y, w, 13, th::SPEC_BG);
-                    rrect(o, x0, y, w, 13, 4, th::PN2);
-                    text(o, &F_R11, x0 + 4, y + 10, &l.text, l.color);
-                    // Etiketten sinyale ince çizgi (adım black_box: Xtensa LLVM hatası)
-                    let stride = core::hint::black_box(W);
-                    let mut i = (y as usize + 13) * stride + x.clamp(0, W as i32 - 1) as usize;
-                    for _ in 0..4 {
-                        o.buf[i] = l.color;
-                        i += stride;
-                    }
+                // Bizi çağıran yıldızlı ve ters, CQ ters, DX cluster çerçeveli
+                let s = if l.color == th.mine { format!("*{}", l.text) } else { l.text.clone() };
+                let w = dot_w(&s, 2) + 8;
+                let x0 = (x - w / 2).clamp(56, W as i32 - w - 2);
+                let Some(r) = (0..3).find(|&r| row_end[r] + 3 < x0) else { continue };
+                row_end[r] = x0 + w;
+                let y = 3 + r as i32 * 22;
+                hits.push((x0, SPEC_Y as i32 + y, x0 + w, SPEC_Y as i32 + y + 18, l.rf));
+                let (bg, fg) = if l.color == th.mine || l.color == th.cq {
+                    (if gfx::colorful() { l.color } else { th.sel }, th.on_sel)
+                } else if l.color == th.dx {
+                    (th.bg, if gfx::colorful() { l.color } else { th.mu })
+                } else {
+                    (th.key2, th.ink)
+                };
+                fill(o, x0, y, w, 18, bg);
+                if l.color == th.dx {
+                    gfx::outline(o, x0, y, w, 18, 1, th.ln);
                 }
+                dot(o, x0 + 4, y + 2, &s, 2, fg);
+                // Etiketten sinyale ince çizgi
+                fill(o, x, y + 18, 1, 4, th.mu);
+                mark(x0, y, w, 22);
             }
-            self.label_hits = hits;
-        } else {
-            self.label_hits.clear();
         }
-        if let Some(d) = dial {
-            let s = fmt_freq(d);
-            let w = gfx::text_w(&F_B12, &s) + 14;
-            // Ayar çizgisi kenara yakınsa (FT8 görünümünde sol kenarda) etiket
-            // ekranın içinde kalsın
-            let x0 = (dx - w / 2).clamp(2, W as i32 - w - 2);
-            // Etiket önce spektrum zemin rengine boyanır ki yuvarlak köşelerin
-            // yumuşatması siyaha (saydam) değil zemine karışsın
-            gfx::fill(o, x0, 3, w, 15, th::SPEC_BG);
-            rrect(o, x0, 3, w, 15, 7, th::AM);
-            text_c(o, &F_B12, x0 + w / 2, 15, &s, th::ON_AM);
-        }
+        self.label_hits = hits;
+        self.over_tiles = mask;
     }
 
     // ------------------------------------------------------------- kare
+
+    /// LO'nun iki yanındaki gürültü eteğini izler ve kareden çıkarır; böylece
+    /// ortada geniş bir boşluk gerekmez. Etek iki yanda birden görülür: 2 bin'den
+    /// uzakta iki yanın zayıf olanına bakılır, böylece tek yandaki gerçek bir
+    /// sinyal etek sanılmaz. Aynı bin'deki sinyal ve gürültü birlikte iner,
+    /// aralarındaki fark değişmez.
+    #[inline(never)]
+    fn track_lo(&mut self, db: &mut [f32], dial: Option<u64>) {
+        let c = N / 2;
+        // Bant değişti: eteğin yüksekliği de değişir, çabuk öğren
+        if let Some(d) = dial {
+            if d.abs_diff(self.lo_dial) > 300_000 {
+                self.lo_fast = LO_FAST;
+            }
+            self.lo_dial = d;
+        }
+        let k = if self.lo_fast > 0 { 0.15 } else { 0.02 };
+        self.lo_fast = self.lo_fast.saturating_sub(1);
+        for j in 1..=LO_REF {
+            let (l, r) = (db[c - j], db[c + j]);
+            let v = if j <= 2 { (l + r) * 0.5 } else { l.min(r) + 2.0 };
+            let a = &mut self.lo_avg[j];
+            // Adım sınırlı: bant değişirkenki kısa sıçramalar ölçüyü bozmasın
+            *a = if a.is_nan() { v } else { *a + (v - *a).clamp(-8.0, 8.0) * k };
+        }
+        let base = self.lo_base();
+        for j in 1..=LO_SKIRT {
+            let a = &self.lo_avg;
+            let e = if j <= 2 { a[j] } else { (a[j - 1] + a[j] + a[j + 1]) / 3.0 } - base;
+            let e = e.clamp(0.0, 30.0);
+            db[c - j] -= e;
+            db[c + j] -= e;
+        }
+    }
+
+    fn lo_base(&self) -> f32 {
+        let far = &self.lo_avg[LO_SKIRT + 1..=LO_REF];
+        far.iter().sum::<f32>() / far.len() as f32
+    }
+
+    /// Tanı: LO'dan uzaklığa (bin) göre eteğin yüksekliği (dB)
+    pub fn lo_report(&self) -> String {
+        let base = self.lo_base();
+        let v: Vec<String> = [1, 2, 3, 4, 6, 8, 12, 16, 20, 24]
+            .iter()
+            .map(|&j| format!("{j}:{:.0}", self.lo_avg[j] - base))
+            .collect();
+        format!("etek (bin:dB) {}", v.join(" "))
+    }
 
     /// Yeni bir spektrum karesini çizer ve şelaleye bir satır ekler.
     pub fn frame(&mut self, fb: &mut Framebuffer, db: &mut [f32], zoom: u32, dial: Option<u64>) {
@@ -1033,60 +1303,72 @@ impl Ui {
         if zoom != self.view.zoom {
             return;
         }
-        // ×1'de LO sızıntısını komşu bin'lerin ortalamasıyla ört
+        // ×1'de LO'nun gürültü eteğini düzleştir, DC'yi komşu bin'lerle ört
         if zoom == 1 {
-            let c = N / 2;
-            let edge = (db[c - 17] + db[c - 16] + db[c + 16] + db[c + 17]) / 4.0;
-            for v in &mut db[c - 15..=c + 15] {
+            self.track_lo(db, dial);
+            let (c, w) = (N / 2, LO_GAP);
+            let edge = (db[c - w - 2] + db[c - w - 1] + db[c + w + 1] + db[c + w + 2]) / 4.0;
+            for v in &mut db[c - w..=c + w] {
                 *v = edge;
             }
         }
 
         let a = self.set.smooth as f32 / 100.0;
+        // Tepe çizgisinin kare başına düşüşü (dB); kalıcıda hiç düşmez
+        let decay = match self.set.peak {
+            1 => 0.5,
+            2 => 0.12,
+            _ => 0.0,
+        };
         for x in 0..W {
             let b0 = x * N / W;
             let b1 = ((x + 1) * N / W).max(b0 + 1);
-            self.col[x] = db[b0..b1].iter().cloned().fold(f32::MIN, f32::max);
-            self.smooth[x] = self.smooth[x] * a + self.col[x] * (1.0 - a);
+            let v = db[b0..b1].iter().cloned().fold(f32::MIN, f32::max);
+            self.col[x] = v;
+            let s = self.smooth[x] * a + v * (1.0 - a);
+            self.smooth[x] = s;
+            self.peak[x] = (self.peak[x] - decay).max(s);
+            self.wf_acc[x] = self.wf_acc[x].max(v);
         }
 
         // Gürültü tabanı: sütunların %20'lik dilimi; yavaşça izlenir
-        self.sorted.copy_from_slice(&self.col);
-        self.sorted.sort_unstable_by(|a, b| a.total_cmp(b));
-        let nf = self.sorted[W / 5];
-        self.floor += (nf - self.floor) * 0.05;
+        self.floor_tick += 1;
+        if self.floor_tick % 4 == 0 {
+            self.sorted.copy_from_slice(&self.col);
+            let nf = *self.sorted.select_nth_unstable_by(W / 5, |a, b| a.total_cmp(b)).1;
+            self.floor += (nf - self.floor) * 0.18;
+        }
         // Alt sınır gürültü tabanının ~15 dB altında (iz panelin dibine yapışmasın),
         // 5 dB adımlarla ve histerezisle değişir (ızgara etiketleri oynamasın)
         let target = self.floor - 15.0;
         let want = (target / 5.0).floor() * 5.0;
         if (want - self.bottom).abs() >= 5.0 && (target - self.bottom - 2.5).abs() > 4.0 {
             self.bottom = want;
+            self.over_for = None;
         }
 
         let key = (self.bottom as i32, self.pb, self.set.spec_range);
-        let layers_changed = self.layers_for != Some(key);
-        if layers_changed {
+        if self.layers_for != Some(key) {
             self.build_layers();
             self.layers_for = Some(key);
-            self.full_redraw = true;
+            self.over_for = None;
         }
-        if layers_changed || self.over_for != Some(dial.unwrap_or(0)) {
+        if self.over_for != Some(dial.unwrap_or(0)) {
             self.build_overlay(dial);
             self.over_for = Some(dial.unwrap_or(0));
+            self.force = u32::MAX;
         }
 
         if !self.spectrum_hidden {
             let t0 = std::time::Instant::now();
+            self.trace_segments();
             self.draw_spectrum(fb);
             self.t_spec_us += t0.elapsed().as_micros() as u64;
         }
 
         // Şelale satırı her wf_every karede bir; aradaki karelerin en büyüğü
-        for x in 0..W {
-            self.wf_acc[x] = self.wf_acc[x].max(self.col[x]);
-        }
         self.wf_count += 1;
-        if self.wf_count >= self.set.wf_every as u32 && self.wf_h > 1 {
+        if self.wf_count >= self.set.wf_every as u32 && self.wf_h > 1 && !self.covered {
             let t1 = std::time::Instant::now();
             let acc = core::mem::take(&mut self.wf_acc);
             self.waterfall_line(fb, &acc, dial);
@@ -1098,70 +1380,102 @@ impl Ui {
         }
     }
 
-    /// Spektrumu çizer: her sütunda yalnız önceki kareye göre değişebilecek
-    /// pikseller yazılır; renkler önceden hazırlanmış katmanlardan gelir.
+    /// Her sütunda izin ve tepe çizgisinin kapladığı satırları hesaplar
+    #[inline(never)]
+    fn trace_segments(&mut self) {
+        core::mem::swap(&mut self.seg, &mut self.old);
+        for x in 0..W {
+            let (l, r) = (self.smooth[x.saturating_sub(1)], self.smooth[(x + 1).min(W - 1)]);
+            self.ty[x] = self.to_y16((l + 2.0 * self.smooth[x] + r) * 0.25);
+        }
+        let show_peak = self.set.peak > 0;
+        let mut py = (self.to_y16(self.peak[0]) / 16) as i16;
+        for x in 0..W {
+            if self.view.in_lo(x) {
+                self.seg[x] = NO_SEG;
+                py = (self.to_y16(self.peak[(x + 1).min(W - 1)]) / 16) as i16;
+                continue;
+            }
+            // Komşularla orta noktalara kadar; kalınlık ~1,3 piksel
+            let y = self.ty[x];
+            let yl = (self.ty[x.saturating_sub(1)] + y) / 2;
+            let yr = (y + self.ty[(x + 1).min(W - 1)]) / 2;
+            let mut s = Seg {
+                a: (y.min(yl).min(yr) - 10).max(0) as i16,
+                b: (y.max(yl).max(yr) + 10) as i16,
+                ..NO_SEG
+            };
+            if show_peak {
+                let p = (self.to_y16(self.peak[x]) / 16) as i16;
+                (s.pa, s.pb) = (p.min(py), p.max(py));
+                py = p;
+            }
+            self.seg[x] = s;
+        }
+    }
+
+    /// Spektrumu 32 piksellik dilimler hâlinde çizer: her dilimde yalnız önceki
+    /// kareye göre değişebilecek satırlar, iç RAM'deki küçük bir satırda
+    /// hazırlanıp ekrana kopyalanır (her piksel bir kez yazılır).
     // Xtensa LLVM 'Cannot select: Constant' hatasından kaçınmak için satır içine alınmaz
     #[inline(never)]
     fn draw_spectrum(&mut self, fb: &mut Framebuffer) {
-        let range = self.set.spec_range as f32;
-        let bottom = self.bottom;
-        let y_bot = SPEC_Y + SPEC_H - 3;
-        let to_y = |v: f32| -> usize {
-            let t = ((v - bottom) / range).clamp(0.0, 1.0);
-            y_bot - (t * (SPEC_H - 8) as f32) as usize
-        };
-        core::mem::swap(&mut self.ty, &mut self.pty);
-        core::mem::swap(&mut self.seg, &mut self.pseg);
-        let mut prev = to_y(self.smooth[0]);
-        let v = self.view;
-        for x in 0..W {
-            if v.in_lo(x) {
-                // LO bölgesinde iz yok
-                self.ty[x] = SPEC_Y + SPEC_H;
-                self.seg[x] = (usize::MAX, 0);
-                let after = v.lo_region().map_or(x, |(_, b)| b + 1).min(W - 1);
-                prev = to_y(self.smooth[after]);
-                continue;
-            }
-            let y = to_y(self.smooth[x]);
-            self.ty[x] = y;
-            self.seg[x] = if prev < y { (prev, y) } else { (y, prev) };
-            prev = y;
-        }
-
-        let full = self.full_redraw;
-        self.full_redraw = false;
-        let cursor = self.cursor;
-        for x in 0..W {
-            let (s0, s1) = self.seg[x];
-            let ty = self.ty[x];
-            let (lo, hi) = if full || self.force[x] {
-                (SPEC_Y, SPEC_Y + SPEC_H - 1)
+        let force = core::mem::take(&mut self.force);
+        let (peak_c, trace, dial, cursor) = (th().peak, th().trace, th().dial, th().ink);
+        for t in 0..TILES {
+            let x0 = t * TILE;
+            let seg: &[Seg; TILE] = self.seg[x0..x0 + TILE].try_into().unwrap();
+            let old: &[Seg; TILE] = self.old[x0..x0 + TILE].try_into().unwrap();
+            let class: &[u8; TILE] = self.class[x0..x0 + TILE].try_into().unwrap();
+            let (lo, hi) = if force & (1 << t) != 0 {
+                (0, SPEC_H - 1)
             } else {
-                let (p0, p1) = self.pseg[x];
-                let lo = s0.min(p0).max(SPEC_Y);
-                let hi = s1.max(p1).max(ty.min(self.pty[x])).min(SPEC_Y + SPEC_H - 1);
-                if lo > hi {
-                    continue;
+                let (mut lo, mut hi) = (i16::MAX, 0i16);
+                for (s, o) in seg.iter().zip(old) {
+                    if s != o {
+                        lo = lo.min(s.a >> 4).min(o.a >> 4).min(s.pa).min(o.pa);
+                        hi = hi.max(s.b >> 4).max(o.b >> 4).max(s.pb).max(o.pb);
+                    }
                 }
-                (lo, hi)
+                (lo.max(0) as usize, (hi as usize).min(SPEC_H - 1))
             };
-            self.force[x] = false;
-            let is_cursor = cursor == Some(x);
+            let cur = self.cursor.filter(|c| c / TILE == t).map(|c| c % TILE);
             for y in lo..=hi {
-                let li = (y - SPEC_Y) * W + x;
-                let ov = self.over.buf[li];
-                fb.buf[y * W + x] = if is_cursor {
-                    th::CY
-                } else if ov != 0 {
-                    ov
-                } else if y >= s0 && y <= s1 {
-                    th::CY
-                } else if y > ty {
-                    self.bgfill.buf[li]
-                } else {
-                    self.bg.buf[li]
-                };
+                let mut line = [0u16; TILE];
+                let y0 = (y * 16) as i16;
+                let bg: [u16; CLASSES] = core::array::from_fn(|c| self.bg[c][y]);
+                let fill: [u16; CLASSES] = core::array::from_fn(|c| self.fill[c][y]);
+                for i in 0..TILE {
+                    let c = class[i];
+                    if c == C_DIAL {
+                        line[i] = dial;
+                        continue;
+                    }
+                    let c = (c & 3) as usize;
+                    let s = seg[i];
+                    line[i] = if y0 + 16 <= s.a {
+                        if (y as i16) >= s.pa && (y as i16) <= s.pb { peak_c } else { bg[c] }
+                    } else if y0 >= s.b {
+                        fill[c]
+                    } else {
+                        let cov = (y0 + 16).min(s.b) - y0.max(s.a);
+                        let base = if y0 + 16 > s.b { fill[c] } else { bg[c] };
+                        if cov >= 16 { trace } else { blend(base, trace, cov as u32 * 16) }
+                    };
+                }
+                if self.over_tiles[y] & (1 << t) != 0 {
+                    let i = y * W + x0;
+                    for (p, &o) in line.iter_mut().zip(&self.over.buf[i..i + TILE]) {
+                        if o != 0 {
+                            *p = o;
+                        }
+                    }
+                }
+                if let Some(c) = cur {
+                    line[c] = cursor;
+                }
+                let i = (SPEC_Y + y) * W + x0;
+                fb.buf[i..i + TILE].copy_from_slice(&line);
             }
         }
     }
@@ -1179,7 +1493,7 @@ impl Ui {
                 // piksel = Δ(Hz) · zoom / 60 = Δ(Hz×4) · zoom / 240
                 let shift = (old4 - d4) * z / 240;
                 if shift != 0 {
-                    shift_rows(fb, shift, self.wf_h);
+                    shift_rows(fb, shift, self.wf_h, self.palette[0]);
                     self.wf_dial = Some(old4 - shift * 240 / z);
                 }
             }
@@ -1193,11 +1507,17 @@ impl Ui {
         let span = self.set.wf_span as f32;
         for x in 0..W {
             fb.buf[start + x] = if self.view.in_lo(x) {
-                th::LO_BG
+                self.palette[0]
             } else {
                 let t = ((col[x] - lo) / span).clamp(0.0, 1.0);
                 self.palette[(t * 255.0) as usize]
             };
+        }
+        // Ayar frekansı ince bir çizgi olarak şelalede de izlenir
+        let dx = self.view.dial_x();
+        if (0..W as i32).contains(&dx) {
+            let p = &mut fb.buf[start + dx as usize];
+            *p = blend(*p, th().dial, 120);
         }
     }
 }
@@ -1208,308 +1528,19 @@ fn blit(fb: &mut Framebuffer, layer: &Framebuffer, y: usize) {
     fb.buf[y * W..y * W + n].copy_from_slice(&layer.buf[..n]);
 }
 
-/// Şelaleyi yatayda `shift` piksel kaydırır (+ sağa), açılan yeri siyah yapar.
-fn shift_rows(fb: &mut Framebuffer, shift: i64, h: usize) {
+/// Şelaleyi yatayda `shift` piksel kaydırır (+ sağa), açılan yeri boş renge boyar.
+fn shift_rows(fb: &mut Framebuffer, shift: i64, h: usize, empty: u16) {
     let s = shift.unsigned_abs() as usize;
     for y in WF_Y..WF_Y + h {
         let row = &mut fb.buf[y * W..(y + 1) * W];
         if s >= W {
-            row.fill(0);
+            row.fill(empty);
         } else if shift > 0 {
             row.copy_within(0..W - s, s);
-            row[..s].fill(0);
+            row[..s].fill(empty);
         } else {
             row.copy_within(s..W, 0);
-            row[W - s..].fill(0);
+            row[W - s..].fill(empty);
         }
     }
-}
-
-// ------------------------------------------------------------ band penceresi
-// Spektrum + ölçek + şelale alanının üstünde açılır; açıkken o alan çizilmez.
-
-const BP_X: i32 = 16;
-const BP_Y: i32 = SPEC_Y as i32 + 22;
-const BP_W: i32 = W as i32 - 32;
-const BP_H: i32 = 210;
-const BB_W: i32 = 114;
-const BB_H: i32 = 62;
-const BB_GAP: i32 = 12;
-const BB_COLS: usize = 6;
-
-/// Band penceresindeki "SET" (görüntü ayarları) düğmesinin sırası
-pub const SET_BUTTON: usize = crate::bands::BANDS.len();
-
-fn band_button_rect(i: usize) -> (i32, i32) {
-    let col = (i % BB_COLS) as i32;
-    let row = (i / BB_COLS) as i32;
-    (BP_X + 14 + col * (BB_W + BB_GAP), BP_Y + 52 + row * (BB_H + BB_GAP))
-}
-
-/// `missing`: QMX'in geçmediği bantlar (bit i); soluk gösterilir ama basılabilir
-pub fn draw_band_popup(fb: &mut Framebuffer, current: Option<usize>, missing: u16) {
-    gfx::fill(fb, 0, SPEC_Y as i32, W as i32, (WF_Y + WF_H - SPEC_Y) as i32, th::BG);
-    rrect(fb, BP_X - 1, BP_Y - 1, BP_W + 2, BP_H + 2, 11, th::CY);
-    rrect(fb, BP_X, BP_Y, BP_W, BP_H, 10, th::PN);
-    text(fb, &F_B16, BP_X + 16, BP_Y + 30, "Band", th::TX);
-    text_r(fb, &F_R14, BP_X + BP_W - 16, BP_Y + 30, "tap outside to close", th::MU);
-    for (i, b) in crate::bands::BANDS.iter().enumerate() {
-        let (x, y) = band_button_rect(i);
-        let sel = current == Some(i);
-        let gone = missing & (1 << i) != 0 && !sel;
-        let (bg, fg, sub) = if sel {
-            (th::AM, th::ON_AM, th::ON_AM)
-        } else if gone {
-            (th::PN, th::LN, th::LN)
-        } else {
-            (th::PN2, th::TX, th::MU)
-        };
-        rrect(fb, x, y, BB_W, BB_H, 8, bg);
-        text_c(fb, &F_B30, x + BB_W / 2, y + 36, b.name, fg);
-        text_c(fb, &F_R11, x + BB_W / 2, y + 54, if gone { "not on QMX" } else { "m" }, sub);
-    }
-    let (x, y) = band_button_rect(SET_BUTTON);
-    rrect(fb, x, y, BB_W, BB_H, 8, th::PN2);
-    text_c(fb, &F_B16, x + BB_W / 2, y + 30, "DISPLAY", th::CY);
-    text_c(fb, &F_R11, x + BB_W / 2, y + 48, "settings", th::MU);
-}
-
-/// Band penceresinde dokunulan yer: Some(Some(i)) düğme, Some(None) pencere içi boşluk,
-/// None pencere dışı.
-pub fn band_popup_hit(x: i32, y: i32) -> Option<Option<usize>> {
-    if x < BP_X || x >= BP_X + BP_W || y < BP_Y || y >= BP_Y + BP_H {
-        return None;
-    }
-    Some((0..=SET_BUTTON).find(|&i| {
-        let (bx, by) = band_button_rect(i);
-        x >= bx && x < bx + BB_W && y >= by && y < by + BB_H
-    }))
-}
-
-/// Pencere kapanınca altında kalan alanı temizler (spektrum ve şelale yeniden dolar).
-pub fn clear_band_popup(fb: &mut Framebuffer) {
-    gfx::fill(fb, 0, SPEC_Y as i32, W as i32, (WF_Y + WF_H - SPEC_Y) as i32, th::BG);
-    gfx::fill(fb, 0, WF_Y as i32, W as i32, WF_H as i32, 0);
-}
-
-// ------------------------------------------------------------- ayar paneli
-// Spektrum + ölçek alanının üstünde açılır; şelale altta akmaya devam eder.
-
-const SP_Y: i32 = SPEC_Y as i32;
-const SP_H: i32 = (WF_Y - SPEC_Y) as i32 - 2;
-const SP_ROW0: i32 = SP_Y + 34;
-const SP_ROW_H: i32 = 42;
-const SP_COL_W: i32 = 392;
-const SP_MINUS_X: i32 = 150;
-const SP_PLUS_X: i32 = 316;
-const SP_BTN: (i32, i32) = (48, 34);
-const SP_RESET: (i32, i32, i32, i32) = (W as i32 - 112, SP_Y + 6, 100, 24);
-const SP_STATION: (i32, i32, i32, i32) = (W as i32 - 290, SP_Y + 6, 166, 24);
-
-const SET_LABELS: [&str; 6] = [
-    "WF bright",
-    "WF contrast",
-    "Spec range",
-    "WF speed",
-    "Palette",
-    "Smoothing",
-];
-
-pub enum SettingsHit {
-    Step(usize, bool),
-    Reset,
-    Station,
-    Inside,
-    Outside,
-}
-
-fn set_cell(i: usize) -> (i32, i32) {
-    (8 + (i % 2) as i32 * SP_COL_W, SP_ROW0 + (i / 2) as i32 * SP_ROW_H)
-}
-
-fn set_value(s: &Settings, i: usize) -> String {
-    match i {
-        0 => format!("{:+} dB", s.wf_bright),
-        1 | 2 => format!("{} dB", s.get(i)),
-        3 => format!("{:.0} /s", 23.4 / s.wf_every as f32),
-        4 => PALETTES[s.palette as usize].0.to_string(),
-        _ => format!("{}%", s.smooth),
-    }
-}
-
-pub fn draw_settings(fb: &mut Framebuffer, s: &Settings) {
-    gfx::fill(fb, 0, SP_Y, W as i32, SP_H + 2, th::BG);
-    rrect(fb, 0, SP_Y, W as i32, SP_H, 10, th::CY);
-    rrect(fb, 1, SP_Y + 1, W as i32 - 2, SP_H - 2, 9, th::PN);
-    text(fb, &F_B16, 14, SP_Y + 24, "Display settings", th::TX);
-    text(fb, &F_R14, 170, SP_Y + 24, "tap the waterfall to close", th::MU);
-    let (rx, ry, rw, rh) = SP_RESET;
-    rrect(fb, rx, ry, rw, rh, 12, th::PN2);
-    text_c(fb, &F_B14, rx + rw / 2, ry + 17, "Reset", th::TX);
-    let (sx, sy, sw, sh) = SP_STATION;
-    rrect(fb, sx, sy, sw, sh, 12, th::PN2);
-    text_c(fb, &F_B14, sx + sw / 2, sy + 17, "Callsign & clock", th::CY);
-
-    for i in 0..6 {
-        let (x, y) = set_cell(i);
-        text(fb, &F_B14, x + 8, y + 23, SET_LABELS[i], th::MU);
-        for (bx, sym) in [(SP_MINUS_X, if i == 4 { "<" } else { "−" }), (SP_PLUS_X, if i == 4 { ">" } else { "+" })] {
-            rrect(fb, x + bx, y, SP_BTN.0, SP_BTN.1, 8, th::PN2);
-            text_c(fb, &F_B16, x + bx + SP_BTN.0 / 2, y + 23, sym, th::CY);
-        }
-        let v = set_value(s, i);
-        let cx = x + (SP_MINUS_X + SP_BTN.0 + SP_PLUS_X) / 2;
-        text_c(fb, &F_B16, cx, y + 23, &v, th::TX);
-    }
-}
-
-pub fn settings_hit(x: i32, y: i32) -> SettingsHit {
-    if y < SP_Y || y >= SP_Y + SP_H {
-        return SettingsHit::Outside;
-    }
-    let (rx, ry, rw, rh) = SP_RESET;
-    if x >= rx && x < rx + rw && y >= ry - 4 && y < ry + rh + 4 {
-        return SettingsHit::Reset;
-    }
-    let (sx, sy, sw, sh) = SP_STATION;
-    if x >= sx && x < sx + sw && y >= sy - 4 && y < sy + sh + 4 {
-        return SettingsHit::Station;
-    }
-    for i in 0..6 {
-        let (cx, cy) = set_cell(i);
-        for (bx, up) in [(SP_MINUS_X, false), (SP_PLUS_X, true)] {
-            if x >= cx + bx - 8 && x < cx + bx + SP_BTN.0 + 8 && y >= cy - 4 && y < cy + SP_BTN.1 + 4 {
-                return SettingsHit::Step(i, up);
-            }
-        }
-    }
-    SettingsHit::Inside
-}
-
-// ------------------------------------------------------ istasyon penceresi
-// Çağrı işareti (dokunmatik klavye) ve elle UTC saati. Band penceresinin
-// yerinde açılır; açıkken spektrum/şelale çizilmez.
-
-const ST_Y: i32 = SPEC_Y as i32;
-const ST_H: i32 = (WF_Y + WF_H) as i32 - SPEC_Y as i32 - 2;
-const KB_ROWS: [&str; 4] = ["1234567890", "QWERTYUIOP", "ASDFGHJKL/", "ZXCVBNM"];
-const KB_X: i32 = 30;
-const KB_COL: i32 = 74;
-const KB_W: i32 = 68;
-const KB_H: i32 = 36;
-const KB_Y: i32 = ST_Y + 72;
-const KB_STEP: i32 = 41;
-const ST_TIME_Y: i32 = KB_Y + 4 * KB_STEP + 6;
-const ST_BTN_H: i32 = 44;
-const ST_CANCEL: (i32, i32) = (476, 140);
-const ST_SAVE: (i32, i32) = (630, 150);
-/// Saat satırı: (x, genişlik) — saat −/+, dakika −/+, AYARLA
-const ST_HM: [i32; 4] = [150, 206, 350, 406];
-const ST_SET: (i32, i32) = (560, 220);
-
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum StationHit {
-    Key(char),
-    Del,
-    Cancel,
-    Save,
-    Hour(bool),
-    Min(bool),
-    SetTime,
-    Inside,
-    Outside,
-}
-
-fn kb_rect(row: usize, col: usize) -> (i32, i32) {
-    (KB_X + col as i32 * KB_COL, KB_Y + row as i32 * KB_STEP)
-}
-
-/// Klavyedeki DEL tuşu: son sıranın sağında, üç tuş genişliğinde
-fn del_rect() -> (i32, i32, i32) {
-    let (x, y) = kb_rect(3, 7);
-    (x, y, 3 * KB_COL - (KB_COL - KB_W))
-}
-
-/// `call`: düzenlenen çağrı işareti, `hh`/`mm`: kurulacak UTC saati
-pub fn draw_station(fb: &mut Framebuffer, call: &str, hh: u32, mm: u32) {
-    gfx::fill(fb, 0, ST_Y, W as i32, ST_H + 2, th::BG);
-    rrect(fb, 0, ST_Y, W as i32, ST_H, 10, th::CY);
-    rrect(fb, 1, ST_Y + 1, W as i32 - 2, ST_H - 2, 9, th::PN);
-    text(fb, &F_B16, 16, ST_Y + 26, "Station", th::TX);
-    text(fb, &F_R11, 16, ST_Y + 46, "callsign", th::MU);
-    // Çağrı işareti kutusu
-    rrect(fb, 120, ST_Y + 10, 340, 50, 8, th::BG);
-    let x = text(fb, &F_B30, 134, ST_Y + 46, call, th::AM);
-    if call.len() < 12 {
-        gfx::fill(fb, x + 3, ST_Y + 48, 16, 3, th::AM);
-    }
-    for ((bx, bw), l, bg, fg) in [(ST_CANCEL, "CANCEL", th::PN2, th::TX), (ST_SAVE, "SAVE", th::CY, th::ON_CY)] {
-        rrect(fb, bx, ST_Y + 13, bw, ST_BTN_H, 8, bg);
-        text_c(fb, &F_B16, bx + bw / 2, ST_Y + 41, l, fg);
-    }
-    // Klavye
-    for (r, row) in KB_ROWS.iter().enumerate() {
-        for (c, ch) in row.chars().enumerate() {
-            let (x, y) = kb_rect(r, c);
-            rrect(fb, x, y, KB_W, KB_H, 6, th::PN2);
-            let mut b = [0u8; 4];
-            text_c(fb, &F_B16, x + KB_W / 2, y + 25, ch.encode_utf8(&mut b), th::TX);
-        }
-    }
-    let (dx, dy, dw) = del_rect();
-    rrect(fb, dx, dy, dw, KB_H, 6, th::PN2);
-    text_c(fb, &F_B16, dx + dw / 2, dy + 25, "DEL", th::AM);
-    // Saat satırı
-    let y = ST_TIME_Y;
-    text(fb, &F_B14, 30, y + 26, "UTC", th::MU);
-    text_c(fb, &F_B30, 104, y + 34, &format!("{hh:02}"), th::TX);
-    text_c(fb, &F_B30, 278, y + 34, ":", th::MU);
-    text_c(fb, &F_B30, 304 - 0, y + 34, &format!("{mm:02}"), th::TX);
-    for (i, &bx) in ST_HM.iter().enumerate() {
-        rrect(fb, bx, y, 48, KB_H, 6, th::PN2);
-        text_c(fb, &F_B16, bx + 24, y + 25, if i % 2 == 0 { "−" } else { "+" }, th::CY);
-    }
-    let (sx, sw) = ST_SET;
-    rrect(fb, sx, y, sw, KB_H, 6, th::AM);
-    text_c(fb, &F_B16, sx + sw / 2, y + 25, "SET CLOCK at :00", th::ON_AM);
-}
-
-pub fn station_hit(x: i32, y: i32) -> StationHit {
-    if y < ST_Y || y >= ST_Y + ST_H {
-        return StationHit::Outside;
-    }
-    let inside = |bx: i32, by: i32, bw: i32, bh: i32| x >= bx - 3 && x < bx + bw + 3 && y >= by - 2 && y < by + bh + 2;
-    if inside(ST_CANCEL.0, ST_Y + 13, ST_CANCEL.1, ST_BTN_H) {
-        return StationHit::Cancel;
-    }
-    if inside(ST_SAVE.0, ST_Y + 13, ST_SAVE.1, ST_BTN_H) {
-        return StationHit::Save;
-    }
-    for (r, row) in KB_ROWS.iter().enumerate() {
-        for (c, ch) in row.chars().enumerate() {
-            let (bx, by) = kb_rect(r, c);
-            if inside(bx, by, KB_W, KB_H) {
-                return StationHit::Key(ch);
-            }
-        }
-    }
-    let (dx, dy, dw) = del_rect();
-    if inside(dx, dy, dw, KB_H) {
-        return StationHit::Del;
-    }
-    for (i, &bx) in ST_HM.iter().enumerate() {
-        if inside(bx, ST_TIME_Y, 48, KB_H) {
-            let up = i % 2 == 1;
-            return if i < 2 { StationHit::Hour(up) } else { StationHit::Min(up) };
-        }
-    }
-    if inside(ST_SET.0, ST_TIME_Y, ST_SET.1, KB_H) {
-        return StationHit::SetTime;
-    }
-    StationHit::Inside
-}
-
-/// Üst şeritteki UTC saatine dokunuldu mu (istasyon penceresini açar)
-pub fn utc_at(x: i32, y: i32) -> bool {
-    y < TOP_H + 6 && (UTC_X - 8..UTC_X + 136).contains(&x)
 }

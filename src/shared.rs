@@ -19,6 +19,10 @@ pub static MYCALL: Mutex<String> = Mutex::new(String::new());
 pub static OTA: AtomicU8 = AtomicU8::new(0);
 /// Web'den istenen sayfa: 0 yok, 1 panadapter, 2 METERS, 3 PROPAGATION
 pub static GOTO: AtomicU8 = AtomicU8::new(0);
+/// Web'den istenen dokunuş: (x << 16) | y; u32::MAX = yok
+pub static TAP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+/// QMX, yeniden başlamadan önce kart tarafından kapatıldı (PS0) ve henüz açılmadı
+pub static QMX_OFF: AtomicBool = AtomicBool::new(false);
 /// Ekran başarımı (ana döngü her 10 sn'de yazar)
 pub static PERF: Mutex<String> = Mutex::new(String::new());
 /// Ana döngüye "QMX'i bırak ve yeniden başlat" isteği
@@ -44,9 +48,18 @@ pub fn load(part: EspDefaultNvsPartition) {
     if let Ok(Some(s)) = nvs.get_str("dxcall", &mut b) {
         *MYCALL.lock().unwrap() = s.to_string();
     }
+    QMX_OFF.store(matches!(nvs.get_u8("qoff"), Ok(Some(1))), Ordering::SeqCst);
     if let Ok(Some(c)) = nvs.get_i32("cal") {
         CAL_TENTHS.store(c, Ordering::Relaxed);
         info!("S-metre kalibrasyonu: {:+.1} dB", c as f32 / 10.0);
+    }
+}
+
+/// QMX'in kart tarafından kapatıldığını yeniden başlamadan sonraya taşır
+pub fn save_qmx_off(part: EspDefaultNvsPartition, off: bool) {
+    QMX_OFF.store(off, Ordering::SeqCst);
+    if let Err(e) = EspNvs::new(part, NS, true).and_then(|n| n.set_u8("qoff", off as u8)) {
+        warn!("QMX durumu kaydedilemedi: {e}");
     }
 }
 

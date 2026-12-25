@@ -17,6 +17,12 @@ pub struct Settings {
     pub palette: i32,
     /// Spektrum yumuşatma yüzdesi (0 = yok)
     pub smooth: i32,
+    /// Tepe tutma: 0 kapalı, 1 hızlı, 2 yavaş düşüş, 3 kalıcı
+    pub peak: i32,
+    /// Bant planı şeridi: 0 kapalı, 1 IARU 1. bölge
+    pub plan: i32,
+    /// Renk düzeni sırası (gfx::SKINS)
+    pub skin: i32,
 }
 
 impl Default for Settings {
@@ -26,20 +32,34 @@ impl Default for Settings {
             wf_span: 52,
             spec_range: 60,
             wf_every: 2,
-            palette: 0,
+            palette: 5,
             smooth: 50,
+            peak: 1,
+            plan: 1,
+            skin: 0,
         }
     }
 }
 
+/// Ayar sayısı
+pub const COUNT: usize = 9;
+/// Seçenekler arasında dönen (sınırda durmayan) ayarlar
+pub fn cycles(i: usize) -> bool {
+    matches!(i, 4 | 6 | 7 | 8)
+}
+
 /// (anahtar, en küçük, en büyük, adım)
-pub const LIMITS: [(&str, i32, i32, i32); 6] = [
+pub const LIMITS: [(&str, i32, i32, i32); COUNT] = [
     ("wfbright", -20, 20, 2),
     ("wfspan", 20, 90, 4),
     ("sprange", 40, 100, 5),
     ("wfevery", 1, 4, 1),
-    ("palette", 0, 2, 1),
+    // Özel sürümde yeni ad: eski sürümün kayıtlı paleti değil, LCD paletiyle açılsın
+    ("palette2", 0, 5, 1),
     ("smooth", 0, 90, 10),
+    ("peak", 0, 3, 1),
+    ("plan", 0, 1, 1),
+    ("skin", 0, 3, 1),
 ];
 
 impl Settings {
@@ -51,6 +71,9 @@ impl Settings {
             self.wf_every,
             self.palette,
             self.smooth,
+            self.peak,
+            self.plan,
+            self.skin,
         ][i]
     }
 
@@ -61,7 +84,10 @@ impl Settings {
             2 => &mut self.spec_range,
             3 => &mut self.wf_every,
             4 => &mut self.palette,
-            _ => &mut self.smooth,
+            5 => &mut self.smooth,
+            6 => &mut self.peak,
+            7 => &mut self.plan,
+            _ => &mut self.skin,
         }
     }
 
@@ -70,7 +96,7 @@ impl Settings {
         let (_, lo, hi, st) = LIMITS[i];
         let v = self.slot(i);
         let n = if up { *v + st } else { *v - st };
-        *v = if i == 4 {
+        *v = if cycles(i) {
             if n > hi { lo } else if n < lo { hi } else { n }
         } else {
             n.clamp(lo, hi)

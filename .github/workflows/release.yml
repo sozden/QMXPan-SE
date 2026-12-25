@@ -31,7 +31,7 @@ jobs:
       - name: Use paths of this runner
         run: |
           # sdkconfig'deki bölüm tablosu yolu ve hedef klasör geliştiricinin Windows makinesine göre
-          sed -i "s#D:/QMXPan#${GITHUB_WORKSPACE}#" sdkconfig.defaults
+          sed -i "s#D:/QMXPan-SE#${GITHUB_WORKSPACE}#" sdkconfig.defaults
           sed -i 's#^target-dir = .*##' .cargo/config.toml
 
       - name: Build Full and Lite
@@ -50,9 +50,9 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/qmxpan-full-*.bin
-            dist/qmxpan-full-ota-*.bin
-            dist/qmxpan-lite-*.bin
+            dist/qmxpan-se-full-*.bin
+            dist/qmxpan-se-full-ota-*.bin
+            dist/qmxpan-se-lite-*.bin
 
   pages:
     needs: build

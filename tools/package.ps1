@@ -1,13 +1,13 @@
 # QMXPan: Full ve Lite paketlerini derler, dağıtım dosyalarını dist\ altına yazar.
 #
-#   qmxpan-full-<sürüm>.bin      tam imaj (önyükleyici + bölümler + uygulama), 0x0'a yazılır
-#   qmxpan-full-ota-<sürüm>.bin  yalnız uygulama: web sayfasından güncelleme için
-#   qmxpan-lite-<sürüm>.bin      tam imaj, 0x0'a yazılır
+#   qmxpan-se-full-<sürüm>.bin      tam imaj (önyükleyici + bölümler + uygulama), 0x0'a yazılır
+#   qmxpan-se-full-ota-<sürüm>.bin  yalnız uygulama: web sayfasından güncelleme için
+#   qmxpan-se-lite-<sürüm>.bin      tam imaj, 0x0'a yazılır
 #   web\                         tarayıcıdan yükleme sayfası için kopyalar ve manifestler
 #
 # Kullanım:  .\tools\package.ps1
 param(
-    [string]$Target = "D:\qpb"
+    [string]$Target = "C:\qpb-se"
 )
 $ErrorActionPreference = "Stop"
 Set-Location (Split-Path $PSScriptRoot -Parent)
@@ -41,7 +41,7 @@ $web = Join-Path $dist "web"
 #  - web yükleyici parçaları: önyükleyici, bölüm tablosu, boş otadata, uygulama.
 #    NVS'e dokunmaz; güncellemede WiFi, çağrı işareti ve ayarlar korunur.
 function Pack($name) {
-    $out = Join-Path $dist "qmxpan-$name-$ver.bin"
+    $out = Join-Path $dist "qmxpan-se-$name-$ver.bin"
     espflash save-image --chip esp32s3 --flash-size 16mb --merge --skip-padding `
         --bootloader (Bootloader) --partition-table partitions.csv $elf $out
     if ($LASTEXITCODE -ne 0) { throw "Birleşik imaj üretilemedi ($name)" }
@@ -54,7 +54,7 @@ function Pack($name) {
 Write-Host "== Full $ver"
 Build "full"
 Pack "full"
-Copy-Item (Join-Path $web "full-app.bin") (Join-Path $dist "qmxpan-full-ota-$ver.bin") -Force
+Copy-Item (Join-Path $web "full-app.bin") (Join-Path $dist "qmxpan-se-full-ota-$ver.bin") -Force
 
 Write-Host "== Lite $ver"
 Build "lite"
@@ -67,7 +67,7 @@ if ($LASTEXITCODE -ne 0) { throw "Bölüm tablosu üretilemedi" }
 
 # ESP Web Tools manifestleri (tarayıcıdan yükleme sayfası)
 foreach ($n in @("full", "lite")) {
-    $title = if ($n -eq "full") { "QMXPan Full" } else { "QMXPan Lite" }
+    $title = if ($n -eq "full") { "QMXPan SE Full" } else { "QMXPan SE Lite" }
     $m = @"
 {
   "name": "$title",
