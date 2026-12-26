@@ -76,7 +76,7 @@ WiFi, çağrı işareti ve ayarlar korunur.
 ya da `qmxpan-se-lite-<sürüm>.bin` dosyasını indirip `0x0` adresine yazın:
 
 ```bash
-espflash write-bin 0x0 qmxpan-se-full-0.16.0.bin
+espflash write-bin 0x0 qmxpan-se-full-0.16.1.bin
 ```
 
 Bu tek parça imaj kayıtlı ayarları da siler.
