@@ -45,7 +45,8 @@ Lite does not start any WiFi at all. That leaves more memory free and gives a si
 ## What you need
 
 - QRP Labs QMX or QMX+ with firmware that has I/Q mode (CAT command `Q9`).
-- Waveshare **ESP32-S3-Touch-LCD-4.3** (the 16 MB flash / 8 MB PSRAM version).
+- Waveshare **ESP32-S3-Touch-LCD-4.3** (8 MB PSRAM; both the 16 MB and the older
+  8 MB flash versions, from firmware 0.16.2 on).
 - USB cable: the board's **USB OTG** port goes to the QMX's USB port. The board's
   other USB port (UART) is only used for installing the firmware.
 - 5 V power for the board.
@@ -78,13 +79,13 @@ Download `qmxpan-se-full-<version>.bin` or `qmxpan-se-lite-<version>.bin` from t
 [Releases](https://github.com/sozden/QMXPan-SE/releases) page and write it at address `0x0`:
 
 ```bash
-espflash write-bin 0x0 qmxpan-se-full-0.16.1.bin
+espflash write-bin 0x0 qmxpan-se-full-0.16.2.bin
 ```
 
 or
 
 ```bash
-esptool.py --chip esp32s3 write_flash 0x0 qmxpan-se-full-0.16.1.bin
+esptool.py --chip esp32s3 write_flash 0x0 qmxpan-se-full-0.16.2.bin
 ```
 
 This single-file image also clears the stored settings.

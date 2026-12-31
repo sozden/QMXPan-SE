@@ -22,7 +22,7 @@ $boot = Get-ChildItem "C:\qpb-se\xtensa-esp32s3-espidf\release\build" -Recurse -
 if (-not $boot) { throw "Derlenmiş bootloader.bin bulunamadı" }
 Write-Host "Önyükleyici: $($boot.FullName)"
 
-espflash flash --port $Port --baud 921600 --chip esp32s3 --flash-size 16mb `
+espflash flash --port $Port --baud 921600 --chip esp32s3 --flash-size 8mb `
     --bootloader $boot.FullName `
     --partition-table partitions.csv `
     --erase-parts otadata `
